@@ -21,3 +21,5 @@ obj/
 
 # Nexus 发布用（本地）
 nexus_bbcode.txt
+
+decompiled/

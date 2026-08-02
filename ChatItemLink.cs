@@ -491,6 +491,36 @@ public static class ChatItemLink
 
         _itemAutocompleteLocale = locale;
         var entries = new List<ItemAutocompleteEntry>();
+        try
+        {
+            CollectItemAutocompleteEntries(entries);
+        }
+        catch
+        {
+            // Keep whatever was collected before the failure. The cache fields below are
+            // always assigned so a bad game model can't force a full rescan on every send.
+        }
+
+        var deduped = entries
+            .GroupBy(entry => entry.DisplayName, ItemNameComparer)
+            .Select(group => group
+                .OrderBy(entry => GetAutocompleteSortOrder(entry.Link.Type))
+                .ThenBy(entry => entry.Link.ModelIdStr, StringComparer.Ordinal)
+                .First())
+            .OrderBy(entry => GetAutocompleteSortOrder(entry.Link.Type))
+            .ThenBy(entry => entry.DisplayName, ItemNameComparer)
+            .ThenBy(entry => entry.Link.ModelIdStr, StringComparer.Ordinal)
+            .ToArray();
+
+        _itemAutocompleteEntries = deduped;
+        _itemLinkByLocalizedTitle = deduped.ToDictionary(
+            entry => entry.DisplayName,
+            entry => entry.Link,
+            ItemNameComparer);
+    }
+
+    static void CollectItemAutocompleteEntries(List<ItemAutocompleteEntry> entries)
+    {
         var cardsById = new Dictionary<string, CardModel>(StringComparer.Ordinal);
         foreach (var card in EnumerateStaticPropertyValues<CardModel>("AllCards"))
             cardsById.TryAdd(card.Id.ToString(), card);
@@ -509,7 +539,13 @@ public static class ChatItemLink
 
         foreach (var card in cardsById.Values)
         {
-            string displayName = card.Title?.Trim() ?? string.Empty;
+            // Title resolution can throw for models without localization entries
+            // (e.g. the test-only MockRecordCardChangedPilesPower added in game v0.110
+            // has no ".title" loc key, and LocTable.GetRawText throws on missing keys).
+            // Skip such entries instead of failing the whole cache build.
+            string displayName;
+            try { displayName = card.Title?.Trim() ?? string.Empty; }
+            catch { continue; }
             if (string.IsNullOrEmpty(displayName))
                 continue;
 
@@ -537,7 +573,9 @@ public static class ChatItemLink
 
         foreach (var relic in relicsById.Values)
         {
-            string displayName = relic.Title.GetFormattedText().Trim();
+            string displayName;
+            try { displayName = relic.Title.GetFormattedText().Trim(); }
+            catch { continue; }
             if (string.IsNullOrEmpty(displayName))
                 continue;
 
@@ -565,7 +603,9 @@ public static class ChatItemLink
 
         foreach (var power in powersById.Values)
         {
-            string displayName = power.Title.GetFormattedText().Trim();
+            string displayName;
+            try { displayName = power.Title.GetFormattedText().Trim(); }
+            catch { continue; }
             if (string.IsNullOrEmpty(displayName))
                 continue;
 
@@ -573,23 +613,6 @@ public static class ChatItemLink
                 displayName,
                 new ItemLinkData(ItemLinkType.Power, power.Id.ToString(), 0)));
         }
-
-        var deduped = entries
-            .GroupBy(entry => entry.DisplayName, ItemNameComparer)
-            .Select(group => group
-                .OrderBy(entry => GetAutocompleteSortOrder(entry.Link.Type))
-                .ThenBy(entry => entry.Link.ModelIdStr, StringComparer.Ordinal)
-                .First())
-            .OrderBy(entry => GetAutocompleteSortOrder(entry.Link.Type))
-            .ThenBy(entry => entry.DisplayName, ItemNameComparer)
-            .ThenBy(entry => entry.Link.ModelIdStr, StringComparer.Ordinal)
-            .ToArray();
-
-        _itemAutocompleteEntries = deduped;
-        _itemLinkByLocalizedTitle = deduped.ToDictionary(
-            entry => entry.DisplayName,
-            entry => entry.Link,
-            ItemNameComparer);
     }
 
     static int GetAutocompleteSortOrder(ItemLinkType type) => type switch
@@ -630,11 +653,22 @@ public static class ChatItemLink
             if (value is not IEnumerable enumerable)
                 continue;
 
-            foreach (var item in enumerable)
+            // Game properties like ModelDb.AllPowers are lazy LINQ queries; enumerating
+            // them can throw mid-iteration, so buffer inside a try/catch and keep the
+            // items that were produced before any failure.
+            var buffered = new List<T>();
+            try
             {
-                if (item is T typed)
-                    yield return typed;
+                foreach (var item in enumerable)
+                {
+                    if (item is T typed)
+                        buffered.Add(typed);
+                }
             }
+            catch { }
+
+            foreach (var typed in buffered)
+                yield return typed;
         }
     }
 

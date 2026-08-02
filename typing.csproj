@@ -14,8 +14,10 @@
   <ItemGroup>
     <Compile Remove="Slay the Spire 2\**" />
     <Compile Remove="sts2_beta\**" />
+    <Compile Remove="decompiled\**" />
     <None Remove="Slay the Spire 2\**" />
     <None Remove="sts2_beta\**" />
+    <None Remove="decompiled\**" />
   </ItemGroup>
 
     <ItemGroup>

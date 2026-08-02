@@ -912,7 +912,10 @@ public partial class ChatPanel : CanvasLayer
 
     void SubmitMessage()
     {
-        string text = ChatItemLink.ReplaceLocalizedItemShortcuts(_chatInput.Text.Trim());
+        string text = _chatInput.Text.Trim();
+        // Shortcut replacement is a nice-to-have; never let it block sending the message.
+        try { text = ChatItemLink.ReplaceLocalizedItemShortcuts(text); }
+        catch { }
         if (string.IsNullOrEmpty(text))
             return;
         SendText(text);
