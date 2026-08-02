@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Godot;
 using MegaCrit.Sts2.Core.Entities.Cards;
@@ -72,6 +73,7 @@ public static class ChatItemLink
     static readonly Regex ItemShortcutPattern = new(@"\[([^\[\]\r\n]+)\]", RegexOptions.Compiled);
 
     static string? _itemAutocompleteLocale;
+    static int _itemAutocompleteModelCount;
     static IReadOnlyList<ItemAutocompleteEntry>? _itemAutocompleteEntries;
     static Dictionary<string, ItemLinkData>? _itemLinkByLocalizedTitle;
 
@@ -484,12 +486,20 @@ public static class ChatItemLink
     static void EnsureItemAutocompleteCache()
     {
         string locale = TranslationServer.GetLocale();
+        // Rebuild when the model registry grows/shrinks too, so items injected by
+        // other mods after the first build (lazy-loading mods) still show up.
+        int modelCount = 0;
+        try { modelCount = GetRegisteredModelsDirect().Count(); }
+        catch { }
+
         if (_itemAutocompleteEntries is not null
             && _itemLinkByLocalizedTitle is not null
-            && _itemAutocompleteLocale == locale)
+            && _itemAutocompleteLocale == locale
+            && _itemAutocompleteModelCount == modelCount)
             return;
 
         _itemAutocompleteLocale = locale;
+        _itemAutocompleteModelCount = modelCount;
         var entries = new List<ItemAutocompleteEntry>();
         try
         {
@@ -521,98 +531,110 @@ public static class ChatItemLink
 
     static void CollectItemAutocompleteEntries(List<ItemAutocompleteEntry> entries)
     {
-        var cardsById = new Dictionary<string, CardModel>(StringComparer.Ordinal);
-        foreach (var card in EnumerateStaticPropertyValues<CardModel>("AllCards"))
-            cardsById.TryAdd(card.Id.ToString(), card);
-        if (cardsById.Count == 0)
+        var registered = GetRegisteredModelsSafe();
+        CollectCategory(entries, registered, ItemLinkType.Card, "AllCards", "AllCardIds",
+            static (CardModel card) => card.Title?.Trim() ?? string.Empty);
+        CollectCategory(entries, registered, ItemLinkType.Relic, "AllRelics", "AllRelicIds",
+            static (RelicModel relic) => relic.Title.GetFormattedText().Trim());
+        CollectCategory(entries, registered, ItemLinkType.Power, "AllPowers", "AllPowerIds",
+            static (PowerModel power) => power.Title.GetFormattedText().Trim());
+    }
+
+    static void CollectCategory<T>(
+        List<ItemAutocompleteEntry> entries,
+        List<AbstractModel> registeredModels,
+        ItemLinkType linkType,
+        string allPropertyName,
+        string idsPropertyName,
+        Func<T, string> getTitle)
+        where T : AbstractModel
+    {
+        var modelsById = new Dictionary<string, T>(StringComparer.Ordinal);
+
+        // Primary source: the model registry snapshot. Unlike the pool-based lazy
+        // queries (ModelDb.AllCards/AllPowers/...), it also contains models injected
+        // by other mods and can't abort mid-enumeration on a single bad model.
+        foreach (var model in registeredModels)
         {
-            foreach (var modelId in EnumerateStaticPropertyValues<ModelId>("AllCardIds"))
+            if (model is not T typed)
+                continue;
+            try { modelsById.TryAdd(typed.Id.ToString(), typed); }
+            catch { }
+        }
+
+        // Fallbacks for game versions where the registry isn't reachable: the
+        // reflection scan over static "AllX" properties, then "AllXIds" + GetById.
+        if (modelsById.Count == 0)
+        {
+            foreach (var model in EnumerateStaticPropertyValues<T>(allPropertyName))
+            {
+                try { modelsById.TryAdd(model.Id.ToString(), model); }
+                catch { }
+            }
+        }
+        if (modelsById.Count == 0)
+        {
+            foreach (var modelId in EnumerateStaticPropertyValues<ModelId>(idsPropertyName))
             {
                 try
                 {
-                    var card = ModelDb.GetById<CardModel>(modelId);
-                    cardsById.TryAdd(card.Id.ToString(), card);
+                    var model = ModelDb.GetById<T>(modelId);
+                    modelsById.TryAdd(model.Id.ToString(), model);
                 }
                 catch { }
             }
         }
 
-        foreach (var card in cardsById.Values)
+        foreach (var model in modelsById.Values)
         {
+            // Skip test-only mock models (game's or other mods'). A throwing IsMock
+            // getter from a badly behaved mod is treated as "not a mock".
+            bool isMock = false;
+            try { isMock = model.IsMock; }
+            catch { }
+            if (isMock)
+                continue;
+
             // Title resolution can throw for models without localization entries
             // (e.g. the test-only MockRecordCardChangedPilesPower added in game v0.110
-            // has no ".title" loc key, and LocTable.GetRawText throws on missing keys).
-            // Skip such entries instead of failing the whole cache build.
+            // has no ".title" loc key, and LocTable.GetRawText throws on missing keys;
+            // mod-added models frequently miss loc entries too). Skip such entries
+            // instead of failing the whole cache build.
             string displayName;
-            try { displayName = card.Title?.Trim() ?? string.Empty; }
+            try { displayName = getTitle(model); }
             catch { continue; }
             if (string.IsNullOrEmpty(displayName))
                 continue;
 
             entries.Add(new ItemAutocompleteEntry(
                 displayName,
-                new ItemLinkData(ItemLinkType.Card, card.Id.ToString(), 0)));
+                new ItemLinkData(linkType, model.Id.ToString(), 0)));
         }
+    }
 
-        var relicsById = new Dictionary<string, RelicModel>(StringComparer.Ordinal);
-        foreach (var relic in EnumerateStaticPropertyValues<RelicModel>("AllRelics"))
-            relicsById.TryAdd(relic.Id.ToString(), relic);
+    // Isolated in a non-inlined helper: if a future game version removes ModelDb.All,
+    // the MissingMethodException surfaces when this method is invoked and is caught by
+    // the caller, instead of failing the caller's own JIT compilation.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static IEnumerable<AbstractModel> GetRegisteredModelsDirect() => ModelDb.All;
 
-        if (relicsById.Count == 0)
+    static List<AbstractModel> GetRegisteredModelsSafe()
+    {
+        var models = new List<AbstractModel>();
+        try
         {
-            foreach (var modelId in EnumerateStaticPropertyValues<ModelId>("AllRelicIds"))
+            foreach (var model in GetRegisteredModelsDirect())
             {
-                try
-                {
-                    var relic = ModelDb.GetById<RelicModel>(modelId);
-                    relicsById.TryAdd(relic.Id.ToString(), relic);
-                }
-                catch { }
+                if (model is not null)
+                    models.Add(model);
             }
         }
-
-        foreach (var relic in relicsById.Values)
+        catch
         {
-            string displayName;
-            try { displayName = relic.Title.GetFormattedText().Trim(); }
-            catch { continue; }
-            if (string.IsNullOrEmpty(displayName))
-                continue;
-
-            entries.Add(new ItemAutocompleteEntry(
-                displayName,
-                new ItemLinkData(ItemLinkType.Relic, relic.Id.ToString(), 0)));
+            // Keep whatever was snapshotted before the failure; the reflection
+            // fallbacks kick in when this comes back empty.
         }
-
-        var powersById = new Dictionary<string, PowerModel>(StringComparer.Ordinal);
-        foreach (var power in EnumerateStaticPropertyValues<PowerModel>("AllPowers"))
-            powersById.TryAdd(power.Id.ToString(), power);
-
-        if (powersById.Count == 0)
-        {
-            foreach (var modelId in EnumerateStaticPropertyValues<ModelId>("AllPowerIds"))
-            {
-                try
-                {
-                    var power = ModelDb.GetById<PowerModel>(modelId);
-                    powersById.TryAdd(power.Id.ToString(), power);
-                }
-                catch { }
-            }
-        }
-
-        foreach (var power in powersById.Values)
-        {
-            string displayName;
-            try { displayName = power.Title.GetFormattedText().Trim(); }
-            catch { continue; }
-            if (string.IsNullOrEmpty(displayName))
-                continue;
-
-            entries.Add(new ItemAutocompleteEntry(
-                displayName,
-                new ItemLinkData(ItemLinkType.Power, power.Id.ToString(), 0)));
-        }
+        return models;
     }
 
     static int GetAutocompleteSortOrder(ItemLinkType type) => type switch
