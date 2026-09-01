@@ -41,6 +41,7 @@ public partial class ChatPanel : CanvasLayer
     const int AutocompleteFontSize = 16;
     const float AutocompleteItemHeight = 28f;
     const float NetworkCheckInterval = 1.0f;
+    const float DragThreshold = 4f;
 
     static readonly Color BgColor = new(0.05f, 0.05f, 0.1f, 0.75f);
     static readonly Color InputBgColor = new(0.08f, 0.08f, 0.15f, 0.9f);
@@ -79,6 +80,11 @@ public partial class ChatPanel : CanvasLayer
     Tween? _fadeTween;
     float _fadeTimer;
     bool _faded;
+
+    bool _dragging;
+    bool _dragPending;
+    Vector2 _dragStartMouse;
+    Vector2 _dragStartContainer;
 
     Control? _activePreview;
     string? _activePreviewMeta;
@@ -181,6 +187,12 @@ public partial class ChatPanel : CanvasLayer
         {
             if (TrySendHoveredItemLink())
                 GetViewport().SetInputAsHandled();
+            return;
+        }
+
+        if (HandleDragInput(evt))
+        {
+            GetViewport().SetInputAsHandled();
             return;
         }
 
@@ -569,6 +581,120 @@ public partial class ChatPanel : CanvasLayer
         _inputBar.Visible = false;
         _inputBar.MouseFilter = Control.MouseFilterEnum.Ignore;
         CloseAutocompletePopup();
+    }
+
+    #endregion
+
+    #region Dragging
+
+    // Returns true when the event was used for dragging and must not reach the GUI.
+    bool HandleDragInput(InputEvent evt) => evt switch
+    {
+        InputEventMouseButton { ButtonIndex: MouseButton.Left } btn =>
+            btn.Pressed ? HandleDragPress(btn.Position) : HandleDragRelease(),
+        InputEventMouseMotion motion => HandleDragMotion(motion.Position),
+        _ => false
+    };
+
+    bool HandleDragPress(Vector2 mouse)
+    {
+        if (_faded)
+            return false;
+
+        // The message area has no clickable controls (except the scrollbar), so a
+        // press there starts dragging right away and is consumed to avoid
+        // click-through to the game underneath.
+        if (_messagePanel.Visible
+            && _messagePanel.GetGlobalRect().HasPoint(mouse)
+            && !IsOnScrollBar(mouse))
+        {
+            BeginDrag(mouse);
+            return true;
+        }
+
+        // Areas with interactive controls (emoji buttons, input bar) use a small
+        // movement threshold instead, so plain clicks still reach the controls.
+        if (IsInDeferredDragArea(mouse))
+        {
+            _dragPending = true;
+            _dragStartMouse = mouse;
+            _dragStartContainer = _chatContainer.Position;
+        }
+
+        return false;
+    }
+
+    bool HandleDragMotion(Vector2 mouse)
+    {
+        if (_dragging)
+        {
+            UpdateDrag(mouse);
+            return true;
+        }
+
+        if (_dragPending && mouse.DistanceTo(_dragStartMouse) >= DragThreshold)
+        {
+            _dragging = true;
+            _dragPending = false;
+            UpdateDrag(mouse);
+            return true;
+        }
+
+        return false;
+    }
+
+    bool HandleDragRelease()
+    {
+        _dragPending = false;
+        if (!_dragging)
+            return false;
+
+        _dragging = false;
+        ResetFadeTimer();
+        // Consume the release so controls under the cursor don't fire a click.
+        return true;
+    }
+
+    void BeginDrag(Vector2 mouse)
+    {
+        _dragging = true;
+        _dragPending = false;
+        _dragStartMouse = mouse;
+        _dragStartContainer = _chatContainer.Position;
+        ResetFadeTimer();
+    }
+
+    void UpdateDrag(Vector2 mouse)
+    {
+        var viewport = GetViewport().GetVisibleRect().Size;
+        var target = _dragStartContainer + (mouse - _dragStartMouse);
+        target.X = Math.Clamp(target.X, 0f, Math.Max(0f, viewport.X - _chatContainer.Size.X));
+        target.Y = Math.Clamp(target.Y, 0f, Math.Max(0f, viewport.Y - _chatContainer.Size.Y));
+        _chatContainer.Position = target;
+
+        if (_emojiOpen)
+            PositionEmojiPopup();
+
+        ResetFadeTimer();
+    }
+
+    bool IsOnScrollBar(Vector2 mouse)
+    {
+        var vbar = _scroll.GetVScrollBar();
+        return vbar.Visible && vbar.GetGlobalRect().HasPoint(mouse);
+    }
+
+    bool IsInDeferredDragArea(Vector2 mouse)
+    {
+        if (_emojiOpen && _emojiPopup.GetGlobalRect().HasPoint(mouse))
+            return true;
+
+        // Input bar background and emoji button; the text field is excluded so
+        // dragging there still selects text.
+        return _inputActive
+            && _inputBar.Visible
+            && _inputBar.GetGlobalRect().HasPoint(mouse)
+            && !_chatInput.GetGlobalRect().HasPoint(mouse);
     }
 
     #endregion
