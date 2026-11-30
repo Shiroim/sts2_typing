@@ -19,7 +19,8 @@ An in-game chat mod for [Slay the Spire 2](https://store.steampowered.com/app/64
 
 | Action | Key |
 |---|---|
-| Open / Send message | `Enter` *(rebindable via ModConfig)* |
+| Open chat | `Enter` by default, configurable via ModConfig |
+| Send while editing | `Enter` or keypad `Enter` |
 | Close chat or Emoji picker | `Esc` |
 | Share hovered item | `Alt + Left-click` |
 | Search items by name | Type `@` in the input box |
@@ -28,28 +29,29 @@ An in-game chat mod for [Slay the Spire 2](https://store.steampowered.com/app/64
 ## Installation
 
 1. Download `typing.zip` from the [latest release](https://github.com/Shiroim/sts2_typing/releases/latest)
-2. Extract into the game's Mods folder:
+2. Extract into the game's `mods` folder:
    ```
-   <Steam library>/steamapps/common/Slay the Spire 2/Mods/
+   <Steam library>/steamapps/common/Slay the Spire 2/mods/
    ```
 3. Launch the game and enable the mod in the Mod menu
 
-The folder must contain both `typing.json` and `typing.dll`. No `.pck` file is required.
+For a manual update, replace `typing.json` and `typing.dll` in the existing mod folder. Keep one copy of Typing in `mods/`. Workshop subscribers can update through Steam.
 
 ## Building from Source
 
 **Requirements**
 
-- [.NET SDK](https://dotnet.microsoft.com/download) matching the version in the game's `global.json`
-- [Godot 4](https://godotengine.org/) with .NET support
+- [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0). The project restores Godot.NET.Sdk 4.5.1 from NuGet.
 - A copy of Slay the Spire 2
 
 **Steps**
 
 1. Clone this repository
-2. Edit the game path reference in `typing.csproj` if needed
-3. Run `dotnet build`
-4. Copy `typing.dll` and `typing.json` into a mod subfolder (e.g. `Mods/typing/`). The build target copies both automatically when `Sts2Dir` is set (no PCK required).
+2. Set the `Sts2Dir` environment variable to your Steam game directory.
+3. Run `dotnet build typing.csproj -c ExportRelease`. The build copies `typing.dll` and `typing.json` to `mods/typing/`.
+4. To build a package while using a Workshop installation, add `-p:DeployMod=false`. Package the DLL from `.godot/mono/temp/bin/ExportRelease/` alongside the repository's `typing.json`.
+
+Run the [regression suites](tests/README.md) against the packaged DLL before releasing.
 
 ## Item Link Format
 
@@ -57,9 +59,9 @@ Links are encoded as `{{type:id}}` in message text and rendered as styled intera
 
 | Type | Example |
 |---|---|
-| Card | `{{card:MegaCrit.Sts2.Cards.Strike:0}}` |
-| Potion | `{{potion:MegaCrit.Sts2.Potions.FirePotion}}` |
-| Relic | `{{relic:MegaCrit.Sts2.Relics.BurningBlood}}` |
+| Card | `{{card:CARD.STRIKE_IRONCLAD:0}}` |
+| Potion | `{{potion:POTION.FIRE_POTION}}` |
+| Relic | `{{relic:RELIC.BURNING_BLOOD}}` |
 | Power / Creature | Auto-inserted via `Alt + Left-click` |
 
 ## License
@@ -91,7 +93,8 @@ Links are encoded as `{{type:id}}` in message text and rendered as styled intera
 
 | 操作 | 按键 |
 |---|---|
-| 打开 / 发送消息 | `Enter`（可通过 ModConfig 重新绑定） |
+| 打开聊天 | 默认为 `Enter`，可通过 ModConfig 修改 |
+| 编辑时发送 | `Enter` 或小键盘回车 |
 | 关闭聊天框或 Emoji 选择器 | `Esc` |
 | 分享当前悬停的物品 | `Alt + 左键` |
 | 按名称搜索物品 | 在输入框中输入 `@` |
@@ -100,28 +103,29 @@ Links are encoded as `{{type:id}}` in message text and rendered as styled intera
 ## 安装
 
 1. 从 [最新 Release](https://github.com/Shiroim/sts2_typing/releases/latest) 下载 `typing.zip`
-2. 解压到游戏 Mods 文件夹：
+2. 解压到游戏的 `mods` 文件夹：
    ```
-   <Steam库路径>/steamapps/common/Slay the Spire 2/Mods/
+   <Steam库路径>/steamapps/common/Slay the Spire 2/mods/
    ```
 3. 启动游戏，在 Mod 菜单中启用
 
-文件夹内须同时包含 `typing.json` 与 `typing.dll`，无需 `.pck` 文件。
+手动更新时，在原模组文件夹内替换 `typing.json` 和 `typing.dll`。`mods/` 下只保留一份 Typing。工坊订阅用户可直接通过 Steam 更新。
 
 ## 从源码构建
 
 **环境要求**
 
-- [.NET SDK](https://dotnet.microsoft.com/download)（版本与游戏目录中 `global.json` 一致）
-- 支持 .NET 的 [Godot 4](https://godotengine.org/)
+- [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)。项目会从 NuGet 还原 Godot.NET.Sdk 4.5.1。
 - Slay the Spire 2 游戏本体
 
 **步骤**
 
 1. 克隆本仓库
-2. 按需修改 `typing.csproj` 中的游戏路径引用
-3. 执行 `dotnet build`
-4. 将 `typing.dll` 和 `typing.json` 复制到同一 mod 子目录（如 `Mods/typing/`）。配置好 `Sts2Dir` 后构建会自动复制，无需 PCK。
+2. 将环境变量 `Sts2Dir` 设为 Steam 游戏安装目录。
+3. 执行 `dotnet build typing.csproj -c ExportRelease`。构建会将 `typing.dll` 和 `typing.json` 复制到 `mods/typing/`。
+4. 已订阅工坊版、只需打包时，在构建命令后加上 `-p:DeployMod=false`。将 `.godot/mono/temp/bin/ExportRelease/` 中的 DLL 与仓库里的 `typing.json` 一起打包。
+
+发布前可针对待发布 DLL 运行[回归测试](tests/README.md)。
 
 ## 物品链接格式
 
@@ -129,9 +133,9 @@ Links are encoded as `{{type:id}}` in message text and rendered as styled intera
 
 | 类型 | 示例 |
 |---|---|
-| 卡牌 | `{{card:MegaCrit.Sts2.Cards.Strike:0}}` |
-| 药水 | `{{potion:MegaCrit.Sts2.Potions.FirePotion}}` |
-| 遗物 | `{{relic:MegaCrit.Sts2.Relics.BurningBlood}}` |
+| 卡牌 | `{{card:CARD.STRIKE_IRONCLAD:0}}` |
+| 药水 | `{{potion:POTION.FIRE_POTION}}` |
+| 遗物 | `{{relic:RELIC.BURNING_BLOOD}}` |
 | 能力 / 目标生物 | 通过 `Alt + 左键` 自动插入 |
 
 ## 开源协议

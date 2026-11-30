@@ -1,0 +1,12 @@
+config_version=5
+
+[application]
+config/name="Typing item regression checks"
+run/main_scene="res://Checks.tscn"
+config/features=PackedStringArray("4.5", "C#")
+
+[dotnet]
+project/assembly_name="ItemsChecks"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"

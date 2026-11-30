@@ -55,6 +55,7 @@ public static class L10n
             ["shared_card"] = "카드를 공유",
             ["shared_potion"] = "포션을 공유",
             ["shared_relic"] = "유물을 공유",
+            ["shared_power"] = "능력을 공유",
         },
         ["fr"] = new()
         {
@@ -64,6 +65,7 @@ public static class L10n
             ["shared_card"] = "a partagé une carte",
             ["shared_potion"] = "a partagé une potion",
             ["shared_relic"] = "a partagé une relique",
+            ["shared_power"] = "a partagé un pouvoir",
         },
         ["de"] = new()
         {
@@ -73,6 +75,7 @@ public static class L10n
             ["shared_card"] = "hat eine Karte geteilt",
             ["shared_potion"] = "hat einen Trank geteilt",
             ["shared_relic"] = "hat ein Relikt geteilt",
+            ["shared_power"] = "hat eine Kraft geteilt",
         },
         ["es"] = new()
         {
@@ -82,6 +85,7 @@ public static class L10n
             ["shared_card"] = "compartió una carta",
             ["shared_potion"] = "compartió una poción",
             ["shared_relic"] = "compartió una reliquia",
+            ["shared_power"] = "compartió un poder",
         },
         ["it"] = new()
         {
@@ -91,6 +95,7 @@ public static class L10n
             ["shared_card"] = "ha condiviso una carta",
             ["shared_potion"] = "ha condiviso una pozione",
             ["shared_relic"] = "ha condiviso una reliquia",
+            ["shared_power"] = "ha condiviso un potere",
         },
         ["pt_BR"] = new()
         {
@@ -100,6 +105,7 @@ public static class L10n
             ["shared_card"] = "compartilhou uma carta",
             ["shared_potion"] = "compartilhou uma poção",
             ["shared_relic"] = "compartilhou uma relíquia",
+            ["shared_power"] = "compartilhou um poder",
         },
         ["ru"] = new()
         {
@@ -109,6 +115,7 @@ public static class L10n
             ["shared_card"] = "показал карту",
             ["shared_potion"] = "показал зелье",
             ["shared_relic"] = "показал реликвию",
+            ["shared_power"] = "показал эффект",
         },
         ["pl"] = new()
         {
@@ -118,6 +125,7 @@ public static class L10n
             ["shared_card"] = "udostępnił kartę",
             ["shared_potion"] = "udostępnił miksturę",
             ["shared_relic"] = "udostępnił relikt",
+            ["shared_power"] = "udostępnił moc",
         },
         ["tr"] = new()
         {
@@ -127,6 +135,7 @@ public static class L10n
             ["shared_card"] = "bir kart paylaştı",
             ["shared_potion"] = "bir iksir paylaştı",
             ["shared_relic"] = "bir kalıntı paylaştı",
+            ["shared_power"] = "bir güç paylaştı",
         },
         ["th"] = new()
         {
@@ -136,6 +145,7 @@ public static class L10n
             ["shared_card"] = "แชร์การ์ด",
             ["shared_potion"] = "แชร์ยา",
             ["shared_relic"] = "แชร์เรลิก",
+            ["shared_power"] = "แชร์พลัง",
         },
         ["id"] = new()
         {
@@ -145,6 +155,7 @@ public static class L10n
             ["shared_card"] = "membagikan kartu",
             ["shared_potion"] = "membagikan ramuan",
             ["shared_relic"] = "membagikan relik",
+            ["shared_power"] = "membagikan kekuatan",
         },
     };
 
@@ -156,7 +167,7 @@ public static class L10n
             return raw;
 
         if (raw.StartsWith("zh"))
-            return raw.Contains("TW") || raw.Contains("HK") ? "zh_TW" : "zh_CN";
+            return raw.Contains("Hant") || raw.Contains("TW") || raw.Contains("HK") || raw.Contains("MO") ? "zh_TW" : "zh_CN";
 
         if (raw.StartsWith("pt"))
             return "pt_BR";

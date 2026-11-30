@@ -5,9 +5,10 @@
     <LangVersion>12.0</LangVersion>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
 
     <!-- 改成你本地的杀戮尖塔2安装目录，例如：C:\Program Files (x86)\Steam\steamapps\common\Slay the Spire 2 -->
-    <Sts2Dir>PATH_TO_YOUR_STS2_DIRECTORY</Sts2Dir>
+    <Sts2Dir Condition="'$(Sts2Dir)' == ''">PATH_TO_YOUR_STS2_DIRECTORY</Sts2Dir>
     <Sts2DataDir>$(Sts2Dir)\data_sts2_windows_x86_64</Sts2DataDir>
   </PropertyGroup>
 
@@ -38,7 +39,7 @@
   </ItemGroup>
 
   <!-- 自动复制 dll 与 0.99 beta manifest (typing.json) -->
-  <Target Name="Copy Mod" AfterTargets="PostBuildEvent">
+  <Target Name="Copy Mod" AfterTargets="PostBuildEvent" Condition="'$(DeployMod)' != 'false'">
     <Message Text="Copying mod to Slay the Spire 2 mods folder..." Importance="high" />
     <MakeDir Directories="$(Sts2Dir)\mods\$(MSBuildProjectName)\" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(Sts2Dir)\mods\$(MSBuildProjectName)\" />

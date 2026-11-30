@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -33,12 +34,12 @@ public readonly record struct ItemLinkData(ItemLinkType Type, string ModelIdStr,
     public string Encode()
     {
         return Type == ItemLinkType.Card
-            ? $"{{{{{Type.ToString().ToLowerInvariant()}:{ModelIdStr}:{UpgradeLevel}}}}}"
+            ? FormattableString.Invariant($"{{{{{Type.ToString().ToLowerInvariant()}:{ModelIdStr}:{UpgradeLevel}}}}}")
             : $"{{{{{Type.ToString().ToLowerInvariant()}:{ModelIdStr}}}}}";
     }
 
     public string MetaTag => Type == ItemLinkType.Card
-        ? $"{Type.ToString().ToLowerInvariant()}:{ModelIdStr}:{UpgradeLevel}"
+        ? FormattableString.Invariant($"{Type.ToString().ToLowerInvariant()}:{ModelIdStr}:{UpgradeLevel}")
         : $"{Type.ToString().ToLowerInvariant()}:{ModelIdStr}";
 }
 
@@ -59,23 +60,22 @@ public readonly record struct ItemAutocompleteEntry(string DisplayName, ItemLink
 public static class ChatItemLink
 {
     static readonly StringComparer ItemNameComparer = StringComparer.CurrentCultureIgnoreCase;
+    const string ModelIdPattern = @"[^.\s{}:|]+\.[^.\s{}:|]+";
+    const string ColorPattern = "(?:[0-9a-f]{6}|[0-9a-f]{8})";
+    static readonly Regex ModelIdExpression = new(@"\A" + ModelIdPattern + @"\z", RegexOptions.NonBacktracking);
     static readonly Regex LinkPattern = new(
-        @"\{\{(card|potion|relic|power):([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?::(\d+))?\}\}",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    static readonly Regex PowerPattern = new(
-        @"\{\{power:([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+):(-?\d+)\|(.+?)\|([0-9A-Fa-f]{6,8})(?:\|(.*?))?\}\}",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    static readonly Regex TargetPattern = new(
-        @"\{\{target\|(.+?)\|([0-9A-Fa-f]{6,8})\}\}",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    static readonly Regex ItemShortcutPattern = new(@"\[([^\[\]\r\n]+)\]", RegexOptions.Compiled);
+        @"\{\{(?:(?<type>card|potion|relic|power):(?<id>" + ModelIdPattern + @")(?::(?<upgrade>[0-9]+))?"
+        + @"|power:(?<id>" + ModelIdPattern + @"):(?<amount>-?[0-9]+)\|(?<creature>[^{}\r\n]*?)\|(?<color>" + ColorPattern + @")(?:\|(?<applier>[^{}\r\n]*))?"
+        + @"|target\|(?<creature>[^{}\r\n]*?)\|(?<color>" + ColorPattern + @"))\}\}",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    static readonly Regex ItemShortcutPattern = new(@"\[((?:\\[\[\]\\]|[^\[\]\r\n])+)\]", RegexOptions.NonBacktracking);
+    static readonly Regex ShortcutEscapePattern = new(@"\\([\[\]\\])");
+    static readonly Action<CardModel>? ApplyCardUpgrade = BindCardUpgrade();
 
     static string? _itemAutocompleteLocale;
     static int _itemAutocompleteModelCount;
     static IReadOnlyList<ItemAutocompleteEntry>? _itemAutocompleteEntries;
-    static Dictionary<string, ItemLinkData>? _itemLinkByLocalizedTitle;
+    static Dictionary<string, ItemLinkData[]>? _itemLinksByLocalizedTitle;
 
     public static string EncodeCard(CardModel card)
     {
@@ -98,24 +98,30 @@ public static class ChatItemLink
     public static string EncodePower(PowerModel power, Creature owner)
     {
         string colorHex = GetCreatureColorHex(owner);
-        string applierName = power.Applier?.Name ?? "";
-        return $"{{{{power:{power.Id}:{power.Amount}|{owner.Name}|{colorHex}|{applierName}}}}}";
+        string applierName = EncodeCreatureName(power.Applier?.Name ?? "");
+        return FormattableString.Invariant($"{{{{power:{power.Id}:{power.Amount}|{EncodeCreatureName(owner.Name)}|{colorHex}|{applierName}}}}}");
     }
 
     public static string EncodeTarget(Creature creature)
     {
         string colorHex = GetCreatureColorHex(creature);
-        return $"{{{{target|{creature.Name}|{colorHex}}}}}";
+        return $"{{{{target|{EncodeCreatureName(creature.Name)}|{colorHex}}}}}";
     }
+
+    // Names are display text in the existing delimited format, with no escape marker.
+    static string EncodeCreatureName(string name) =>
+        name.Replace('{', '｛').Replace('}', '｝').Replace('|', '｜').Replace('\r', ' ').Replace('\n', ' ');
 
     public static IReadOnlyList<ItemAutocompleteEntry> FindAutocompleteEntries(string prefix)
     {
         EnsureItemAutocompleteCache();
 
-        if (_itemAutocompleteEntries is null || string.IsNullOrWhiteSpace(prefix))
-            return Array.Empty<ItemAutocompleteEntry>();
-
         prefix = prefix.Trim();
+        if (_itemAutocompleteEntries is null)
+            return Array.Empty<ItemAutocompleteEntry>();
+        if (prefix.Length == 0)
+            return _itemAutocompleteEntries;
+
         return _itemAutocompleteEntries
             .Where(entry => entry.DisplayName.StartsWith(prefix, StringComparison.CurrentCultureIgnoreCase))
             .ToArray();
@@ -123,29 +129,72 @@ public static class ChatItemLink
 
     public static string ReplaceLocalizedItemShortcuts(string text)
     {
+        if (!text.Contains('['))
+            return text;
+
         EnsureItemAutocompleteCache();
-        if (_itemLinkByLocalizedTitle is null || _itemLinkByLocalizedTitle.Count == 0)
+        if (_itemLinksByLocalizedTitle is null || _itemLinksByLocalizedTitle.Count == 0)
             return text;
 
         return ItemShortcutPattern.Replace(text, match =>
         {
-            string localizedName = match.Groups[1].Value.Trim();
+            string localizedName = ShortcutEscapePattern.Replace(match.Groups[1].Value, "$1").Trim();
+            if (TryGetShortcutLink(localizedName, out var exactLink))
+                return exactLink.Encode();
+
             int upgradeLevel = 0;
 
             while (localizedName.EndsWith('+'))
             {
                 upgradeLevel++;
                 localizedName = localizedName[..^1].TrimEnd();
+                if (TryGetShortcutLink(localizedName, out var upgraded) && upgraded.Type == ItemLinkType.Card)
+                    return (upgraded with { UpgradeLevel = upgradeLevel }).Encode();
             }
 
-            if (!_itemLinkByLocalizedTitle.TryGetValue(localizedName, out var link))
+            int suffix = localizedName.LastIndexOf('+');
+            if (upgradeLevel > 0 || suffix < 0
+                || !int.TryParse(localizedName.AsSpan(suffix + 1), NumberStyles.None, CultureInfo.InvariantCulture, out upgradeLevel)
+                || !TryGetShortcutLink(localizedName[..suffix].TrimEnd(), out var link) || link.Type != ItemLinkType.Card)
                 return match.Value;
 
-            if (link.Type == ItemLinkType.Card)
-                link = link with { UpgradeLevel = upgradeLevel };
-            return link.Encode();
+            return (link with { UpgradeLevel = upgradeLevel }).Encode();
         });
     }
+
+    static bool TryGetShortcutLink(string title, out ItemLinkData link)
+    {
+        link = default;
+        if (_itemLinksByLocalizedTitle!.TryGetValue(title, out var matches))
+        {
+            link = matches[0];
+            return true;
+        }
+
+        int separator = title.LastIndexOf('|');
+        if (separator < 0 || !_itemLinksByLocalizedTitle.TryGetValue(title[..separator].TrimEnd(), out matches))
+            return false;
+
+        var id = title.AsSpan(separator + 1).Trim();
+        foreach (var match in matches)
+        {
+            if (!id.SequenceEqual(match.ModelIdStr)) continue;
+            link = match;
+            return true;
+        }
+        return false;
+    }
+
+    public static bool IsAutocompleteTitleAmbiguous(string title) =>
+        _itemLinksByLocalizedTitle?.TryGetValue(title, out var matches) == true && matches.Length > 1;
+
+    public static string FormatLocalizedShortcut(ItemAutocompleteEntry entry) =>
+        FormatLocalizedShortcut(IsAutocompleteTitleAmbiguous(entry.DisplayName)
+            ? $"{entry.DisplayName} | {entry.Link.ModelIdStr}"
+            : entry.DisplayName);
+
+    public static string FormatLocalizedShortcut(string title) =>
+        $"[{title.Replace("\\", "\\\\").Replace("[", "\\[").Replace("]", "\\]")}]";
 
     public static string GetCreatureColorHex(Creature creature)
     {
@@ -159,70 +208,13 @@ public static class ChatItemLink
     public static List<MessageSegment> Parse(string text)
     {
         var segments = new List<MessageSegment>();
-        var allMatches = new List<(Match Match, string Kind)>();
-
-        foreach (Match m in LinkPattern.Matches(text))
-            allMatches.Add((m, "link"));
-        foreach (Match m in PowerPattern.Matches(text))
-            allMatches.Add((m, "power"));
-        foreach (Match m in TargetPattern.Matches(text))
-            allMatches.Add((m, "target"));
-
-        allMatches.Sort((a, b) => a.Match.Index.CompareTo(b.Match.Index));
-
         int lastIndex = 0;
-        foreach (var (match, kind) in allMatches)
+        foreach (Match match in LinkPattern.Matches(text))
         {
-            if (match.Index < lastIndex) continue;
-
             if (match.Index > lastIndex)
                 segments.Add(new TextSegment(text[lastIndex..match.Index]));
 
-            switch (kind)
-            {
-                case "link":
-                {
-                    string typeStr = match.Groups[1].Value.ToLowerInvariant();
-                    string idStr = match.Groups[2].Value;
-                    int upgrade = match.Groups[3].Success ? int.Parse(match.Groups[3].Value) : 0;
-
-                    if (!TryParseType(typeStr, out var linkType))
-                    {
-                        segments.Add(new TextSegment(match.Value));
-                        break;
-                    }
-
-                    var link = new ItemLinkData(linkType, idStr, upgrade);
-                    string? displayName = ResolveDisplayName(link);
-                    segments.Add(displayName is null
-                        ? new TextSegment(match.Value)
-                        : new LinkSegment(link, displayName));
-                    break;
-                }
-                case "power":
-                {
-                    string powerId = match.Groups[1].Value;
-                    int amount = int.Parse(match.Groups[2].Value);
-                    string creatureName = match.Groups[3].Value;
-                    string colorHex = match.Groups[4].Value;
-                    string applierName = match.Groups[5].Success ? match.Groups[5].Value : "";
-
-                    var data = new PowerLinkData(powerId, amount, creatureName, colorHex, applierName);
-                    string? displayName = ResolvePowerDisplayName(data);
-                    segments.Add(displayName is null
-                        ? new TextSegment(match.Value)
-                        : new PowerSegment(data, displayName));
-                    break;
-                }
-                case "target":
-                {
-                    string creatureName = match.Groups[1].Value;
-                    string colorHex = match.Groups[2].Value;
-                    segments.Add(new TargetSegment(new TargetData(creatureName, colorHex)));
-                    break;
-                }
-            }
-
+            segments.Add(ParseLink(match) ?? new TextSegment(match.Value));
             lastIndex = match.Index + match.Length;
         }
 
@@ -232,21 +224,50 @@ public static class ChatItemLink
         return segments;
     }
 
-    public static bool ContainsLink(string text) =>
-        LinkPattern.IsMatch(text) || PowerPattern.IsMatch(text) || TargetPattern.IsMatch(text);
+    static MessageSegment? ParseLink(Match match)
+    {
+        string modelId = match.Groups["id"].Value;
+        if (match.Groups["type"].Success)
+        {
+            int upgrade = 0;
+            var upgradeText = match.Groups["upgrade"];
+            if (!TryParseType(match.Groups["type"].Value.ToLowerInvariant(), out var type)
+                || (upgradeText.Success && !int.TryParse(upgradeText.ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out upgrade)))
+                return null;
+
+            var link = new ItemLinkData(type, modelId, upgrade);
+            return ResolveDisplayName(link) is { } title ? new LinkSegment(link, title) : null;
+        }
+
+        string creatureName = match.Groups["creature"].Value;
+        string color = match.Groups["color"].Value;
+        var amountText = match.Groups["amount"];
+        if (!amountText.Success)
+            return new TargetSegment(new TargetData(creatureName, color));
+
+        if (!int.TryParse(amountText.ValueSpan, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int amount))
+            return null;
+
+        var power = new PowerLinkData(modelId, amount, creatureName, color, match.Groups["applier"].Value);
+        return ResolveDisplayName(new ItemLinkData(ItemLinkType.Power, modelId)) is { } powerTitle
+            ? new PowerSegment(power, powerTitle) : null;
+    }
+
+    public static bool ContainsLink(string text) => LinkPattern.IsMatch(text);
 
     public static bool TryParseMeta(string meta, out ItemLinkData link)
     {
         link = default;
-        string[] parts = meta.Split(':');
-        if (parts.Length < 2) return false;
+        string[] parts = meta.Split(':', 4);
+        if (parts.Length < 2 || !TryParseType(parts[0], out var linkType) || !ModelIdExpression.IsMatch(parts[1]))
+            return false;
 
-        if (!TryParseType(parts[0], out var linkType)) return false;
+        int upgrade = 0;
+        if (parts.Length > 2 && (parts.Length != 3 || linkType != ItemLinkType.Card
+            || !int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out upgrade)))
+            return false;
 
-        string idStr = parts[1];
-        int upgrade = parts.Length >= 3 && int.TryParse(parts[2], out int u) ? u : 0;
-
-        link = new ItemLinkData(linkType, idStr, upgrade);
+        link = new ItemLinkData(linkType, parts[1], upgrade);
         return true;
     }
 
@@ -254,17 +275,58 @@ public static class ChatItemLink
     {
         try
         {
-            var modelId = ModelId.Deserialize(link.ModelIdStr);
-            var canonical = ModelDb.GetById<CardModel>(modelId);
-            var mutable = canonical.ToMutable();
-            for (int i = 0; i < link.UpgradeLevel; i++)
-            {
-                mutable.UpgradeInternal();
-                mutable.FinalizeUpgradeInternal();
-            }
-            return mutable;
+            return CreateCardCopy(GetCanonicalCard(link), link.UpgradeLevel);
         }
         catch { return null; }
+    }
+
+    static CardModel GetCanonicalCard(ItemLinkData link) =>
+        ModelDb.GetById<CardModel>(ModelId.Deserialize(link.ModelIdStr));
+
+    static CardModel? CreateCardCopy(CardModel canonical, int upgradeLevel)
+    {
+        if (upgradeLevel > canonical.MaxUpgradeLevel || (upgradeLevel > 0 && ApplyCardUpgrade is null))
+            return null;
+
+        var mutable = canonical.ToMutable();
+        for (int i = 0; i < upgradeLevel; i++)
+        {
+            ApplyCardUpgrade!(mutable);
+            mutable.FinalizeUpgradeInternal();
+        }
+        return mutable;
+    }
+
+    static Action<CardModel>? BindCardUpgrade()
+    {
+        // v0.114.0 replaced the parameterless method with an optional silent argument.
+        var cardType = typeof(CardModel);
+        if (cardType.GetMethod("UpgradeInternal", [typeof(bool)]) is { } method)
+        {
+            var upgrade = method.CreateDelegate<Action<CardModel, bool>>();
+            return card => upgrade(card, true);
+        }
+
+        return cardType.GetMethod("UpgradeInternal", Type.EmptyTypes)?.CreateDelegate<Action<CardModel>>();
+    }
+
+    static string ResolveCardTitle(ItemLinkData link)
+    {
+        var canonical = GetCanonicalCard(link);
+        if (link.UpgradeLevel > 0)
+        {
+            try
+            {
+                if (CreateCardCopy(canonical, link.UpgradeLevel) is { } upgraded)
+                    return upgraded.Title;
+            }
+            catch
+            {
+                // Keep the localized base title if a card cannot be upgraded for display.
+            }
+        }
+
+        return canonical.Title;
     }
 
     public static PotionModel? ResolvePotion(ItemLinkData link)
@@ -307,83 +369,55 @@ public static class ChatItemLink
         catch { return null; }
     }
 
-    public static HoverTip? ResolvePowerHoverTip(ItemLinkData link)
-    {
-        var power = ResolvePower(link);
-        if (power is null)
-            return null;
-
-        if (!power.HasSmartDescription)
-            return power.DumbHoverTip;
-
-        var desc = power.SmartDescription;
-        desc.Add("Amount", 1m);
-        desc.Add("OnPlayer", true);
-        desc.Add("IsMultiplayer", true);
-        desc.Add("PlayerCount", 2m);
-        desc.Add("OwnerName", "");
-        desc.Add("ApplierName", "");
-        desc.Add("TargetName", "");
-        desc.Add("singleStarIcon", "[img]res://images/packed/sprite_fonts/star_icon.png[/img]");
-        desc.Add("energyPrefix", EnergyIconHelper.GetPrefix(power));
-
-        try { power.DynamicVars.AddTo(desc); } catch { }
-
-        return new HoverTip(power, desc.GetFormattedText(), true);
-    }
+    public static HoverTip? ResolvePowerHoverTip(ItemLinkData link) =>
+        ResolvePowerHoverTip(new PowerLinkData(link.ModelIdStr, 1, "", ""), isPlayer: true);
 
     public static HoverTip? ResolvePowerHoverTip(PowerLinkData data, bool isPlayer)
     {
         try
         {
-            var modelId = ModelId.Deserialize(data.PowerIdStr);
-            var power = ModelDb.GetById<PowerModel>(modelId);
+            var power = ResolvePower(data);
+            if (power is null)
+                return null;
 
             if (!power.HasSmartDescription)
-                return power.DumbHoverTip;
+                return ResolveDumbPowerHoverTip(power, data.Amount);
 
             var desc = power.SmartDescription;
-            desc.Add("Amount", (decimal)data.Amount);
             desc.Add("OnPlayer", isPlayer);
             desc.Add("IsMultiplayer", true);
             desc.Add("PlayerCount", 2m);
-            desc.Add("OwnerName", data.CreatureName);
-            desc.Add("ApplierName", data.ApplierName);
             desc.Add("TargetName", "");
             desc.Add("singleStarIcon", "[img]res://images/packed/sprite_fonts/star_icon.png[/img]");
             desc.Add("energyPrefix", EnergyIconHelper.GetPrefix(power));
 
             try { power.DynamicVars.AddTo(desc); } catch { }
 
-            if (!string.IsNullOrEmpty(data.ApplierName))
-            {
-                desc.AddObj("ApplierName", new StringVar("ApplierName", data.ApplierName));
-                desc.AddObj("Applier", new StringVar("Applier", data.ApplierName));
-            }
-            if (!string.IsNullOrEmpty(data.CreatureName))
-                desc.Add("OwnerName", data.CreatureName);
-
+            string applier = EscapeRichText(data.ApplierName);
+            desc.Add("Amount", (decimal)data.Amount);
+            desc.Add("OwnerName", EscapeRichText(data.CreatureName));
+            desc.Add("ApplierName", applier);
+            desc.AddObj("Applier", new StringVar("Applier", applier));
             return new HoverTip(power, desc.GetFormattedText(), true);
         }
         catch { return null; }
     }
 
-    static string? ResolvePowerDisplayName(PowerLinkData data)
+    static HoverTip ResolveDumbPowerHoverTip(PowerModel power, int amount)
     {
-        var power = ResolvePower(data);
-        return power?.Title.GetFormattedText();
+        try { return FormatDumbPowerHoverTip(power, amount); }
+        catch (MissingMethodException) { return power.DumbHoverTip; }
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static HoverTip FormatDumbPowerHoverTip(PowerModel power, int amount) => power.GetDumbHoverTip(amount);
+
+    static string EscapeRichText(string text) => text.Replace("[", "[lb]");
 
     public static Color GetPowerColor(PowerLinkData data)
     {
-        var power = ResolvePower(data);
-        var type = power?.GetTypeForAmount(data.Amount) ?? PowerType.None;
-        return type switch
-        {
-            PowerType.Buff => new Color("77ff67"),
-            PowerType.Debuff => new Color("ff6563"),
-            _ => new Color("FFF6E2")
-        };
+        try { return GetPowerTypeColor(ResolvePower(data)?.GetTypeForAmount(data.Amount) ?? PowerType.None); }
+        catch { return GetPowerTypeColor(PowerType.None); }
     }
 
     static string? ResolveDisplayName(ItemLinkData link)
@@ -392,7 +426,7 @@ public static class ChatItemLink
         {
             return link.Type switch
             {
-                ItemLinkType.Card => ResolveCard(link)?.Title,
+                ItemLinkType.Card => ResolveCardTitle(link),
                 ItemLinkType.Potion => ResolvePotion(link)?.Title.GetFormattedText(),
                 ItemLinkType.Relic => ResolveRelic(link)?.Title.GetFormattedText(),
                 ItemLinkType.Power => ResolvePower(link)?.Title.GetFormattedText(),
@@ -417,7 +451,7 @@ public static class ChatItemLink
         {
             return link.Type switch
             {
-                ItemLinkType.Card => GetCardRarityColor(ResolveCard(link)?.Rarity ?? CardRarity.Common),
+                ItemLinkType.Card => GetCardRarityColor(GetCanonicalCard(link).Rarity),
                 ItemLinkType.Potion => GetPotionRarityColor(ResolvePotion(link)?.Rarity ?? PotionRarity.Common),
                 ItemLinkType.Relic => GetRelicRarityColor(ResolveRelic(link)?.Rarity ?? RelicRarity.Common),
                 ItemLinkType.Power => GetPowerTypeColor(ResolvePower(link)?.GetTypeForAmount(1) ?? PowerType.None),
@@ -493,7 +527,7 @@ public static class ChatItemLink
         catch { }
 
         if (_itemAutocompleteEntries is not null
-            && _itemLinkByLocalizedTitle is not null
+            && _itemLinksByLocalizedTitle is not null
             && _itemAutocompleteLocale == locale
             && _itemAutocompleteModelCount == modelCount)
             return;
@@ -511,22 +545,15 @@ public static class ChatItemLink
             // always assigned so a bad game model can't force a full rescan on every send.
         }
 
-        var deduped = entries
-            .GroupBy(entry => entry.DisplayName, ItemNameComparer)
-            .Select(group => group
-                .OrderBy(entry => GetAutocompleteSortOrder(entry.Link.Type))
-                .ThenBy(entry => entry.Link.ModelIdStr, StringComparer.Ordinal)
-                .First())
+        var sorted = entries
             .OrderBy(entry => GetAutocompleteSortOrder(entry.Link.Type))
             .ThenBy(entry => entry.DisplayName, ItemNameComparer)
             .ThenBy(entry => entry.Link.ModelIdStr, StringComparer.Ordinal)
             .ToArray();
 
-        _itemAutocompleteEntries = deduped;
-        _itemLinkByLocalizedTitle = deduped.ToDictionary(
-            entry => entry.DisplayName,
-            entry => entry.Link,
-            ItemNameComparer);
+        _itemAutocompleteEntries = sorted;
+        _itemLinksByLocalizedTitle = sorted.GroupBy(entry => entry.DisplayName, ItemNameComparer)
+            .ToDictionary(group => group.Key, group => group.Select(entry => entry.Link).ToArray(), ItemNameComparer);
     }
 
     static void CollectItemAutocompleteEntries(List<ItemAutocompleteEntry> entries)
@@ -538,6 +565,8 @@ public static class ChatItemLink
             static (RelicModel relic) => relic.Title.GetFormattedText().Trim());
         CollectCategory(entries, registered, ItemLinkType.Power, "AllPowers", "AllPowerIds",
             static (PowerModel power) => power.Title.GetFormattedText().Trim());
+        CollectCategory(entries, registered, ItemLinkType.Potion, "AllPotions", "AllPotionIds",
+            static (PotionModel potion) => potion.Title.GetFormattedText().Trim());
     }
 
     static void CollectCategory<T>(
@@ -603,7 +632,7 @@ public static class ChatItemLink
             string displayName;
             try { displayName = getTitle(model); }
             catch { continue; }
-            if (string.IsNullOrEmpty(displayName))
+            if (string.IsNullOrEmpty(displayName) || displayName.Contains('\r') || displayName.Contains('\n'))
                 continue;
 
             entries.Add(new ItemAutocompleteEntry(

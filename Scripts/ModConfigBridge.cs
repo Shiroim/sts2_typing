@@ -5,8 +5,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Reflection;
 using Godot;
 
 namespace Typing.Scripts;
@@ -20,7 +18,13 @@ internal static class ModConfigBridge
 
     internal static Key ChatToggleKey { get; private set; } = ChatToggleKeyDefault;
 
-    private static bool _available;
+    internal static bool MatchesChatShortcut(InputEventKey key)
+    {
+        if (ChatToggleKey == Key.None) return false;
+        if (key.GetKeycodeWithModifiers() == ChatToggleKey) return true;
+        return key.Keycode == Key.KpEnter && (Key.Enter | (Key)key.GetModifiersMask()) == ChatToggleKey;
+    }
+
     private static bool _registered;
     private static Type? _apiType;
     private static Type? _entryType;
@@ -36,41 +40,31 @@ internal static class ModConfigBridge
     {
         var tree = (SceneTree)Engine.GetMainLoop();
         tree.ProcessFrame -= OnNextFrame;
-        Detect();
-        if (_available)
+        if (!_registered && Detect())
         {
             Register();
-            ChatToggleKey = (Key)GetValue<long>(KeyChatToggle, (long)ChatToggleKeyDefault);
+            if (_registered)
+                ChatToggleKey = (Key)GetValue<long>(KeyChatToggle, (long)ChatToggleKeyDefault);
         }
     }
 
-    private static void Detect()
+    private static bool Detect()
     {
-        try
+        foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
         {
-            var allTypes = AppDomain.CurrentDomain.GetAssemblies()
-                .SelectMany(a =>
-                {
-                    try { return a.GetTypes(); }
-                    catch { return Type.EmptyTypes; }
-                })
-                .ToArray();
-
-            _apiType = allTypes.FirstOrDefault(t => t.FullName == "ModConfig.ModConfigApi");
-            _entryType = allTypes.FirstOrDefault(t => t.FullName == "ModConfig.ConfigEntry");
-            _configTypeEnum = allTypes.FirstOrDefault(t => t.FullName == "ModConfig.ConfigType");
-            _available = _apiType != null && _entryType != null && _configTypeEnum != null;
+            if (assembly.GetType("ModConfig.ModConfigApi") is not { } api)
+                continue;
+            _apiType = api;
+            _entryType = assembly.GetType("ModConfig.ConfigEntry");
+            _configTypeEnum = assembly.GetType("ModConfig.ConfigType");
+            return _entryType != null && _configTypeEnum != null;
         }
-        catch
-        {
-            _available = false;
-        }
+        return false;
     }
 
     private static void Register()
     {
         if (_registered) return;
-        _registered = true;
 
         try
         {
@@ -85,12 +79,9 @@ internal static class ModConfigBridge
                 ["ko"] = "Typing 채팅",
             };
 
-            var registerMethod = _apiType!.GetMethods(BindingFlags.Public | BindingFlags.Static)
-                .Where(m => m.Name == "Register")
-                .OrderByDescending(m => m.GetParameters().Length)
-                .First();
-
-            if (registerMethod.GetParameters().Length == 4)
+            var registerMethod = _apiType!.GetMethod("Register",
+                [typeof(string), typeof(string), typeof(Dictionary<string, string>), entries.GetType()]);
+            if (registerMethod != null)
             {
                 registerMethod.Invoke(null, new object[]
                 {
@@ -102,6 +93,8 @@ internal static class ModConfigBridge
             }
             else
             {
+                registerMethod = _apiType.GetMethod("Register", [typeof(string), typeof(string), entries.GetType()])
+                    ?? throw new MissingMethodException(_apiType.FullName, "Register");
                 registerMethod.Invoke(null, new object[]
                 {
                     ModId,
@@ -109,6 +102,7 @@ internal static class ModConfigBridge
                     entries,
                 });
             }
+            _registered = true;
         }
         catch (Exception e)
         {
@@ -118,10 +112,10 @@ internal static class ModConfigBridge
 
     internal static T GetValue<T>(string key, T fallback)
     {
-        if (!_available) return fallback;
+        if (!_registered) return fallback;
         try
         {
-            var result = _apiType!.GetMethod("GetValue", BindingFlags.Public | BindingFlags.Static)
+            var result = _apiType!.GetMethod("GetValue", 1, [typeof(string), typeof(string)])
                 ?.MakeGenericMethod(typeof(T))
                 ?.Invoke(null, new object[] { ModId, key });
             return result != null ? (T)result : fallback;

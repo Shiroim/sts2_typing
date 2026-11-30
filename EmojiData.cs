@@ -34,7 +34,7 @@ public static class EmojiData
         foreach (var (name, svg) in Emojis)
         {
             if (_textureCache.ContainsKey(name)) continue;
-            var image = new Image();
+            using var image = new Image();
             image.LoadSvgFromString(svg, 2f);
             _textureCache[name] = ImageTexture.CreateFromImage(image);
         }

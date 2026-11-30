@@ -1,0 +1,16 @@
+<Project Sdk="Godot.NET.Sdk/4.5.1">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>true</ImplicitUsings>
+    <TypingDll Condition="'$(TypingDll)' == ''">$(MSBuildProjectDirectory)/../../.godot/mono/temp/bin/ExportRelease/typing.dll</TypingDll>
+    <GameData>$(Sts2Dir)/data_sts2_windows_x86_64</GameData>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="typing" HintPath="$(TypingDll)" />
+    <Reference Include="sts2" HintPath="$(GameData)/sts2.dll" />
+    <Reference Include="0Harmony" HintPath="$(GameData)/0Harmony.dll" />
+    <Reference Include="Steamworks.NET" HintPath="$(GameData)/Steamworks.NET.dll" />
+    <Reference Include="SmartFormat" HintPath="$(GameData)/SmartFormat.dll" />
+  </ItemGroup>
+</Project>

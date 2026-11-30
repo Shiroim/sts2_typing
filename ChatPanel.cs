@@ -1,11 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using Godot;
 using MegaCrit.Sts2.addons.mega_text;
 using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.UI;
 using MegaCrit.Sts2.Core.HoverTips;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
@@ -13,11 +17,22 @@ using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.Combat;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Nodes.Debug;
+using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using Typing.Scripts;
 using MegaCrit.Sts2.Core.Nodes.Potions;
 using MegaCrit.Sts2.Core.Nodes.Relics;
+using MegaCrit.Sts2.Core.Nodes.Rewards;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
+using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
+using MegaCrit.Sts2.Core.Nodes.Screens.RelicCollection;
+using MegaCrit.Sts2.Core.Nodes.Screens.RunHistoryScreen;
+using MegaCrit.Sts2.Core.Nodes.Screens.Settings;
+using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
+using MegaCrit.Sts2.Core.Nodes.Screens.TreasureRoomRelic;
 using MegaCrit.Sts2.Core.Platform;
+using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace Typing;
@@ -60,15 +75,19 @@ public partial class ChatPanel : CanvasLayer
     Button _emojiButton = null!;
     Control _emojiOverlay = null!;
     PanelContainer _emojiPopup = null!;
+    GridContainer _emojiGrid = null!;
     PanelContainer _autocompletePopup = null!;
     VBoxContainer _autocompleteList = null!;
 
     bool _inputActive;
+    Control? _returnFocus;
+    Key? _consumedKey;
     bool _emojiOpen;
     bool _autocompleteOpen;
     bool _pendingScroll;
     INetGameService? _netService;
-    bool _handlerRegistered;
+    MessageHandlerDelegate<ChatMessage>? _chatMessageHandler;
+    long _networkGeneration;
     readonly List<RichTextLabel> _messageLabels = new();
     readonly List<ItemAutocompleteEntry> _autocompleteResults = new();
     readonly List<Button> _autocompleteButtons = new();
@@ -83,6 +102,7 @@ public partial class ChatPanel : CanvasLayer
 
     bool _dragging;
     bool _dragPending;
+    bool _hasMoved;
     Vector2 _dragStartMouse;
     Vector2 _dragStartContainer;
 
@@ -90,7 +110,6 @@ public partial class ChatPanel : CanvasLayer
     string? _activePreviewMeta;
 
     float _networkCheckTimer;
-    NCharacterSelectScreen? _cachedCharScreen;
 
     Font? _sharpFont;
 
@@ -109,10 +128,57 @@ public partial class ChatPanel : CanvasLayer
         var root = WithSharpSettings(ThemeDB.Singleton.FallbackFont, oversampling);
 
         var fallbacks = root.Fallbacks;
-        fallbacks.Add(new SystemFont { MultichannelSignedDistanceField = true, AllowSystemFallback = true });
+        if (OS.GetName() == "Linux")
+            AddLinuxFontFallbacks(fallbacks);
+
+        using var systemFallback = new SystemFont { MultichannelSignedDistanceField = true, AllowSystemFallback = true };
+        fallbacks.Add(systemFallback);
         root.Fallbacks = fallbacks;
 
         return root;
+    }
+
+    static void AddLinuxFontFallbacks(Godot.Collections.Array<Font> fallbacks)
+    {
+        var installed = OS.GetSystemFonts().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int index = 0;
+        foreach (string family in GetLinuxFontFamilies(TranslationServer.GetLocale()))
+        {
+            if (!installed.Remove(family))
+                continue;
+
+            // SystemFont chooses one name from FontNames. Separate resources form the glyph fallback chain.
+            using var preferred = new SystemFont
+            {
+                FontNames = [family],
+                MultichannelSignedDistanceField = true,
+                AllowSystemFallback = false
+            };
+            fallbacks.Insert(index++, preferred);
+        }
+    }
+
+    static string[] GetLinuxFontFamilies(string locale)
+    {
+        locale = locale.ToLowerInvariant().Replace('-', '_');
+        (string notoRegion, string sourceHanFamily) = locale switch
+        {
+            _ when locale.StartsWith("ja", StringComparison.Ordinal) => ("JP", "Source Han Sans"),
+            _ when locale.StartsWith("ko", StringComparison.Ordinal) => ("KR", "Source Han Sans K"),
+            _ when locale.StartsWith("zh", StringComparison.Ordinal)
+                && (locale.Contains("_hk") || locale.Contains("_mo")) => ("HK", "Source Han Sans HC"),
+            _ when locale.StartsWith("zh", StringComparison.Ordinal)
+                && (locale.Contains("hant") || locale.Contains("_tw")) => ("TC", "Source Han Sans TC"),
+            _ => ("SC", "Source Han Sans SC")
+        };
+
+        return
+        [
+            "Noto Sans", "DejaVu Sans", "Liberation Sans",
+            $"Noto Sans CJK {notoRegion}", sourceHanFamily,
+            "Noto Sans CJK SC", "Noto Sans CJK TC", "Noto Sans CJK HK", "Noto Sans CJK JP", "Noto Sans CJK KR",
+            "Microsoft YaHei"
+        ];
     }
 
     // Duplicates a font and applies oversampling / MSDF to it and every entry in its
@@ -132,11 +198,15 @@ public partial class ChatPanel : CanvasLayer
                 break;
         }
 
-        var fallbacks = dup.Fallbacks;
-        for (int i = 0; i < fallbacks.Count; i++)
-            if (fallbacks[i] is Font f)
-                fallbacks[i] = WithSharpSettings(f, oversampling);
-        dup.Fallbacks = fallbacks;
+        // A shallow Resource duplicate can share collection storage with the theme.
+        var original = source.Fallbacks;
+        var copies = new Godot.Collections.Array<Font>();
+        foreach (var font in original)
+        {
+            using var copy = WithSharpSettings(font, oversampling);
+            copies.Add(copy);
+        }
+        dup.Fallbacks = copies;
 
         return dup;
     }
@@ -150,14 +220,23 @@ public partial class ChatPanel : CanvasLayer
         HideInput();
         CloseEmojiPopup();
         _chatContainer.Modulate = new Color(1, 1, 1, 0);
+        _chatContainer.Hide();
         _faded = true;
+        GetViewport().SizeChanged += OnChatViewportResized;
+        GetWindow().FocusExited += OnWindowFocusExited;
+        ChatLobbyNetwork.ServiceChanged += ManageNetworkLifecycle;
         ManageNetworkLifecycle();
     }
 
     public override void _ExitTree()
     {
-        UnregisterHandler();
+        GetWindow().FocusExited -= OnWindowFocusExited;
+        GetViewport().SizeChanged -= OnChatViewportResized;
+        ChatLobbyNetwork.ServiceChanged -= ManageNetworkLifecycle;
+        UseNetService(null, clearHistory: false);
         DismissPreview();
+        _sharpFont?.Dispose();
+        _sharpFont = null;
     }
 
     public override void _Process(double delta)
@@ -169,7 +248,7 @@ public partial class ChatPanel : CanvasLayer
             ManageNetworkLifecycle();
         }
 
-        if (!_inputActive)
+        if (!_inputActive && !_dragging && !_dragPending)
         {
             _fadeTimer -= (float)delta;
             if (_fadeTimer <= 0f && !_faded)
@@ -196,19 +275,51 @@ public partial class ChatPanel : CanvasLayer
             return;
         }
 
-        if (evt is not InputEventKey { Pressed: true } key)
+        if (evt is not InputEventKey key)
+            return;
+
+        // Match a consumed shortcut's release (and key repeat) to its press.
+        if (_consumedKey == key.Keycode && (!key.Pressed || key.Echo))
+        {
+            if (!key.Pressed) _consumedKey = null;
+            GetViewport().SetInputAsHandled();
+            return;
+        }
+        if (!key.Pressed)
             return;
 
         if (_inputActive)
         {
-            if (HandleAutocompleteInput(key))
+            if (GameUiOwnsKeyboard())
             {
+                CloseInput(interrupted: true);
+                return;
+            }
+            RestoreChatAfterHandFocus();
+            var owner = GetViewport().GuiGetFocusOwner();
+            if (owner != null && !IsAncestorOf(owner))
+            {
+                // A dialog or another mod now owns keyboard input.
+                CloseInput(interrupted: true);
+                return;
+            }
+            if (owner == null && !_emojiOpen)
+                FocusEditor();
+            if (_chatInput.HasImeText())
+                return;
+            if (owner is BaseButton && key.Keycode is Key.Enter or Key.KpEnter)
+                return;
+            if (!_emojiOpen && HandleAutocompleteInput(key))
+            {
+                if (key.Keycode is Key.Enter or Key.KpEnter or Key.Escape)
+                    _consumedKey = key.Keycode;
                 GetViewport().SetInputAsHandled();
                 return;
             }
 
             if (key.Keycode == Key.Escape)
             {
+                _consumedKey = key.Keycode;
                 if (_emojiOpen)
                     CloseEmojiPopup();
                 else
@@ -217,25 +328,50 @@ public partial class ChatPanel : CanvasLayer
             }
             else if (key.Keycode == Key.Enter || key.Keycode == Key.KpEnter)
             {
-                SubmitMessage();
-                CloseInput();
+                _consumedKey = key.Keycode;
+                if (SubmitMessage())
+                    CloseInput();
                 GetViewport().SetInputAsHandled();
             }
             return;
         }
 
-        var toggleKey = ModConfigBridge.ChatToggleKey;
-        bool toggleMatched = key.Keycode == toggleKey
-            || (toggleKey == Key.Enter && key.Keycode == Key.KpEnter);
-        if (toggleMatched && !key.AltPressed && !key.CtrlPressed)
+        if (!key.Echo && ModConfigBridge.MatchesChatShortcut(key) && !GameUiOwnsKeyboard())
         {
             var focused = GetViewport().GuiGetFocusOwner();
             if (focused is TextEdit or LineEdit)
                 return;
 
+            _consumedKey = key.Keycode;
             OpenInput();
             GetViewport().SetInputAsHandled();
         }
+    }
+
+    // Both the game and ModConfig capture new bindings in the settings screen.
+    static bool GameUiOwnsKeyboard()
+    {
+        if (NDevConsole.IsConsoleVisible || NModalContainer.Instance?.OpenModal != null)
+            return true;
+        return NGame.Instance?.RootSceneContainer?.CurrentScene switch
+        {
+            NMainMenu menu => menu.SubmenuStack?.Peek() is NSettingsScreen,
+            NRun run => run.GlobalUi?.SubmenuStack?.Stack?.Peek() is NSettingsScreen,
+            _ => false
+        };
+    }
+
+    void OnWindowFocusExited()
+    {
+        _dragging = false;
+        _dragPending = false;
+        _consumedKey = null;
+    }
+
+    public override void _UnhandledKeyInput(InputEvent evt)
+    {
+        if (_inputActive && _chatInput.HasFocus())
+            GetViewport().SetInputAsHandled();
     }
 
     #region UI Construction
@@ -245,10 +381,10 @@ public partial class ChatPanel : CanvasLayer
         _root = new Control
         {
             Name = "ChatRoot",
-            AnchorsPreset = (int)Control.LayoutPreset.FullRect,
             MouseFilter = Control.MouseFilterEnum.Ignore
         };
         AddChild(_root);
+        _root.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
 
         _chatContainer = new Control
         {
@@ -261,7 +397,7 @@ public partial class ChatPanel : CanvasLayer
         _messagePanel = new PanelContainer
         {
             Name = "MessagePanel",
-            MouseFilter = Control.MouseFilterEnum.Ignore
+            MouseFilter = Control.MouseFilterEnum.Pass
         };
         ApplyPanelStyle(_messagePanel, BgColor, 6);
         _messagePanel.Position = Vector2.Zero;
@@ -306,7 +442,7 @@ public partial class ChatPanel : CanvasLayer
         hbox.AddThemeConstantOverride("separation", 4);
         _inputBar.AddChild(hbox);
 
-        _chatInput = new LineEdit
+        _chatInput = new ChatLineEdit
         {
             Name = "ChatInput",
             PlaceholderText = L10n.Get("input_placeholder"),
@@ -317,6 +453,10 @@ public partial class ChatPanel : CanvasLayer
         };
         ApplyInputStyle(_chatInput);
         _chatInput.TextChanged += OnChatInputTextChanged;
+        _chatInput.FocusExited += () =>
+        {
+            if (_inputActive) Callable.From(RestoreChatAfterHandFocus).CallDeferred();
+        };
         hbox.AddChild(_chatInput);
 
         _emojiButton = new Button
@@ -354,7 +494,6 @@ public partial class ChatPanel : CanvasLayer
         _emojiOverlay = new Control
         {
             Name = "EmojiOverlay",
-            AnchorsPreset = (int)Control.LayoutPreset.FullRect,
             MouseFilter = Control.MouseFilterEnum.Stop,
             Visible = false
         };
@@ -362,6 +501,7 @@ public partial class ChatPanel : CanvasLayer
         _emojiOverlay.AddThemeStyleboxOverride("panel", overlayStyle);
         _emojiOverlay.GuiInput += OnOverlayInput;
         _root.AddChild(_emojiOverlay);
+        _emojiOverlay.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
 
         _emojiPopup = new PanelContainer
         {
@@ -378,15 +518,15 @@ public partial class ChatPanel : CanvasLayer
         margin.AddThemeConstantOverride("margin_bottom", 4);
         _emojiPopup.AddChild(margin);
 
-        var grid = new GridContainer
+        _emojiGrid = new GridContainer
         {
             Name = "EmojiGrid",
             Columns = EmojiColumns,
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
         };
-        grid.AddThemeConstantOverride("h_separation", 2);
-        grid.AddThemeConstantOverride("v_separation", 2);
-        margin.AddChild(grid);
+        _emojiGrid.AddThemeConstantOverride("h_separation", 2);
+        _emojiGrid.AddThemeConstantOverride("v_separation", 2);
+        margin.AddChild(_emojiGrid);
 
         Color tint = GetLocalPlayerColor();
 
@@ -406,7 +546,7 @@ public partial class ChatPanel : CanvasLayer
             };
             var emojiName = name;
             btn.Pressed += () => OnEmojiSelected(emojiName);
-            grid.AddChild(btn);
+            _emojiGrid.AddChild(btn);
         }
     }
 
@@ -442,35 +582,46 @@ public partial class ChatPanel : CanvasLayer
         int rows = (EmojiData.Emojis.Length + EmojiColumns - 1) / EmojiColumns;
         float popupH = rows * (EmojiButtonSize + 2) + 8 + 16;
 
-        var containerPos = _chatContainer.Position;
-        float x = containerPos.X - 40;
-        float y = containerPos.Y + MessageAreaHeight + 4 + InputBarHeight + 4;
-
-        _emojiPopup.Position = new Vector2(x, y);
-        _emojiPopup.Size = new Vector2(popupW, popupH);
+        PositionPopup(_emojiPopup, new Vector2(popupW, popupH));
     }
 
     void PositionAutocompletePopup()
     {
         int visibleCount = GetVisibleAutocompleteCount();
         float popupH = visibleCount * (AutocompleteItemHeight + 2f) + 18f;
-        var containerPos = _chatContainer.Position;
+        PositionPopup(_autocompletePopup, new Vector2(PanelWidth, popupH));
+    }
 
-        _autocompletePopup.Position = new Vector2(
-            containerPos.X,
-            containerPos.Y + MessageAreaHeight + 4 + InputBarHeight + 4);
-        _autocompletePopup.Size = new Vector2(PanelWidth, popupH);
+    void PositionPopup(Control popup, Vector2 size)
+    {
+        popup.Size = size;
+        var position = _chatContainer.Position;
+        float below = position.Y + _chatContainer.Size.Y + 4;
+        position.Y = below + popup.Size.Y <= GetViewport().GetVisibleRect().Size.Y
+            ? below : position.Y - popup.Size.Y - 4;
+        popup.Position = ClampToViewport(position, popup.Size);
+    }
+
+    Vector2 ClampToViewport(Vector2 position, Vector2 size) =>
+        position.Clamp(Vector2.Zero, (GetViewport().GetVisibleRect().Size - size).Max(Vector2.Zero));
+
+    void OnChatViewportResized()
+    {
+        if (_hasMoved)
+            _chatContainer.Position = ClampToViewport(_chatContainer.Position, _chatContainer.Size);
+        else
+            AnchorChatContainer();
+        if (_emojiOpen) PositionEmojiPopup();
+        if (_autocompleteOpen) PositionAutocompletePopup();
     }
 
     void AnchorChatContainer()
     {
         float totalHeight = MessageAreaHeight + 4 + InputBarHeight;
         var viewport = GetViewport().GetVisibleRect().Size;
-        _chatContainer.Position = new Vector2(
-            viewport.X - PanelWidth - Margin,
-            TopOffset
-        );
         _chatContainer.Size = new Vector2(PanelWidth, totalHeight);
+        _chatContainer.Position = ClampToViewport(new Vector2(viewport.X - PanelWidth - Margin, TopOffset),
+            _chatContainer.Size);
     }
 
     static void ApplyPanelStyle(PanelContainer panel, Color bgColor, int cornerRadius)
@@ -555,25 +706,48 @@ public partial class ChatPanel : CanvasLayer
 
     void OpenInput()
     {
+        _returnFocus = GetViewport().GuiGetFocusOwner();
+        FadeIn();
         _inputActive = true;
         _inputBar.Visible = true;
         _inputBar.MouseFilter = Control.MouseFilterEnum.Stop;
         _chatInput.PlaceholderText = L10n.Get("input_placeholder");
-        _chatInput.Text = string.Empty;
         CloseAutocompletePopup();
-        _chatInput.GrabFocus();
-        _chatInput.CallDeferred(Control.MethodName.GrabFocus);
-        FadeIn();
+        FocusEditor();
     }
 
-    void CloseInput()
+    void FocusEditor()
+    {
+        _chatInput.GrabFocus();
+        _chatInput.Edit();
+    }
+
+    void RestoreChatAfterHandFocus()
+    {
+        if (!_inputActive || !IsInsideTree())
+            return;
+        // At turn start the game focuses the hand even if the player is editing.
+        var owner = GetViewport().GuiGetFocusOwner();
+        if (owner is null or LineEdit or TextEdit || owner.GetAncestorOfType<NPlayerHand>() == null)
+            return;
+        _returnFocus = owner;
+        FocusEditor();
+    }
+
+    void CloseInput(bool interrupted = false)
     {
         _inputActive = false;
         CloseEmojiPopup();
-        CloseAutocompletePopup();
         _chatInput.ReleaseFocus();
         HideInput();
         ResetFadeTimer();
+        if (!interrupted)
+            _chatInput.Text = string.Empty;
+        if (!interrupted && GetViewport().GuiGetFocusOwner() == null && GodotObject.IsInstanceValid(_returnFocus)
+            && _returnFocus!.IsVisibleInTree() && !_returnFocus.IsQueuedForDeletion()
+            && _returnFocus.FocusMode != Control.FocusModeEnum.None)
+            _returnFocus.GrabFocus();
+        _returnFocus = null;
     }
 
     void HideInput()
@@ -598,7 +772,11 @@ public partial class ChatPanel : CanvasLayer
 
     bool HandleDragPress(Vector2 mouse)
     {
-        if (_faded)
+        if (_faded || (_emojiOpen && !_emojiPopup.GetGlobalRect().HasPoint(mouse)))
+            return false;
+
+        var hovered = GetViewport().GuiGetHoveredControl();
+        if (hovered == null || !IsAncestorOf(hovered))
             return false;
 
         // The message area has no clickable controls (except the scrollbar), so a
@@ -666,11 +844,9 @@ public partial class ChatPanel : CanvasLayer
 
     void UpdateDrag(Vector2 mouse)
     {
-        var viewport = GetViewport().GetVisibleRect().Size;
         var target = _dragStartContainer + (mouse - _dragStartMouse);
-        target.X = Math.Clamp(target.X, 0f, Math.Max(0f, viewport.X - _chatContainer.Size.X));
-        target.Y = Math.Clamp(target.Y, 0f, Math.Max(0f, viewport.Y - _chatContainer.Size.Y));
-        _chatContainer.Position = target;
+        _chatContainer.Position = ClampToViewport(target, _chatContainer.Size);
+        _hasMoved = true;
 
         if (_emojiOpen)
             PositionEmojiPopup();
@@ -703,8 +879,8 @@ public partial class ChatPanel : CanvasLayer
 
     void OnChatInputTextChanged(string _)
     {
-        if (_autocompleteOpen)
-            RefreshAutocomplete(forceOpen: true);
+        if (_inputActive && !_chatInput.HasImeText())
+            RefreshAutocomplete(forceOpen: false);
     }
 
     bool HandleAutocompleteInput(InputEventKey key)
@@ -752,11 +928,13 @@ public partial class ChatPanel : CanvasLayer
 
     bool RefreshAutocomplete(bool forceOpen)
     {
-        if (!TryGetAutocompleteContext(out int replaceStart, out int replaceEnd, out string prefix))
+        if (!TryGetAutocompleteContext(out int replaceStart, out int replaceEnd, out string prefix, out bool explicitSearch))
         {
-            CloseAutocompletePopup();
+            if (_autocompleteOpen) CloseAutocompletePopup();
             return false;
         }
+        if (!explicitSearch && !forceOpen && !_autocompleteOpen)
+            return false;
 
         var matches = ChatItemLink.FindAutocompleteEntries(prefix);
         if (matches.Count == 0)
@@ -765,55 +943,75 @@ public partial class ChatPanel : CanvasLayer
             return false;
         }
 
-        string? selectedName = _autocompleteSelectedIndex >= 0
+        ItemLinkData? selectedLink = _autocompleteSelectedIndex >= 0
             && _autocompleteSelectedIndex < _autocompleteResults.Count
-            ? _autocompleteResults[_autocompleteSelectedIndex].DisplayName
+            ? _autocompleteResults[_autocompleteSelectedIndex].Link
             : null;
 
         _autocompleteReplaceStart = replaceStart;
         _autocompleteReplaceEnd = replaceEnd;
         _autocompleteResults.Clear();
         _autocompleteResults.AddRange(matches);
-        _autocompleteSelectedIndex = selectedName is null
+        _autocompleteSelectedIndex = selectedLink is null
             ? 0
-            : _autocompleteResults.FindIndex(entry => entry.DisplayName == selectedName);
+            : _autocompleteResults.FindIndex(entry => entry.Link == selectedLink.Value);
         if (_autocompleteSelectedIndex < 0)
             _autocompleteSelectedIndex = 0;
 
         EnsureAutocompleteSelectionVisible();
 
-        if (forceOpen || _autocompleteOpen)
-            OpenAutocompletePopup();
+        OpenAutocompletePopup();
 
         return true;
     }
 
-    bool TryGetAutocompleteContext(out int replaceStart, out int replaceEnd, out string prefix)
+    bool TryGetAutocompleteContext(out int replaceStart, out int replaceEnd, out string prefix, out bool explicitSearch)
     {
         replaceStart = -1;
         replaceEnd = -1;
         prefix = string.Empty;
+        explicitSearch = false;
 
         string text = _chatInput.Text;
-        int caret = Math.Clamp(_chatInput.CaretColumn, 0, text.Length);
-        if (text.Length == 0)
+        int caret = GetUtf16Index(text, _chatInput.CaretColumn);
+        if (caret == 0)
             return false;
 
+        int at = text.LastIndexOf('@', caret - 1);
+        explicitSearch = at >= 0 && (at == 0 || char.IsWhiteSpace(text[at - 1]))
+            && text.AsSpan(at + 1, caret - at - 1).IndexOfAny('[', ']') < 0;
         int start = caret;
-        while (start > 0 && !char.IsWhiteSpace(text[start - 1]))
-            start--;
+        if (explicitSearch)
+            start = at;
+        else
+        {
+            while (start > 0 && !char.IsWhiteSpace(text[start - 1]))
+                start--;
+        }
 
         int end = caret;
         while (end < text.Length && !char.IsWhiteSpace(text[end]))
             end++;
 
-        prefix = text[start..caret].Trim();
-        if (string.IsNullOrWhiteSpace(prefix))
+        prefix = text[(explicitSearch ? start + 1 : start)..caret].Trim();
+        if (!explicitSearch && prefix.Length == 0)
             return false;
 
         replaceStart = start;
         replaceEnd = end;
         return true;
+    }
+
+    static int GetUtf16Index(string text, int caretColumn)
+    {
+        int index = 0;
+        // Godot LineEdit uses Unicode code points. C# string ranges use UTF-16 code units.
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (caretColumn-- <= 0) break;
+            index += rune.Utf16SequenceLength;
+        }
+        return index;
     }
 
     void OpenAutocompletePopup()
@@ -834,16 +1032,12 @@ public partial class ChatPanel : CanvasLayer
         _autocompleteReplaceStart = -1;
         _autocompleteReplaceEnd = -1;
 
-        foreach (var button in _autocompleteButtons)
-            button.QueueFree();
-        _autocompleteButtons.Clear();
+        ClearAutocompleteButtons();
     }
 
     void RefreshAutocompleteButtons()
     {
-        foreach (var button in _autocompleteButtons)
-            button.QueueFree();
-        _autocompleteButtons.Clear();
+        ClearAutocompleteButtons();
 
         int visibleStart = GetAutocompleteVisibleStart();
         int visibleEnd = Math.Min(visibleStart + AutocompleteMaxResults, _autocompleteResults.Count);
@@ -852,9 +1046,12 @@ public partial class ChatPanel : CanvasLayer
         {
             int index = i;
             var entry = _autocompleteResults[i];
+            string displayName = ChatItemLink.IsAutocompleteTitleAmbiguous(entry.DisplayName)
+                ? $"{entry.DisplayName} ({entry.Link.ModelIdStr})"
+                : entry.DisplayName;
             var button = new Button
             {
-                Text = $"[{ChatItemLink.GetAutocompleteTypeLabel(entry.Link.Type)}] {entry.DisplayName}",
+                Text = $"[{ChatItemLink.GetAutocompleteTypeLabel(entry.Link.Type)}] {displayName}",
                 Alignment = HorizontalAlignment.Left,
                 CustomMinimumSize = new Vector2(PanelWidth - 16f, AutocompleteItemHeight),
                 FocusMode = Control.FocusModeEnum.None,
@@ -871,6 +1068,16 @@ public partial class ChatPanel : CanvasLayer
             _autocompleteList.AddChild(button);
             _autocompleteButtons.Add(button);
         }
+    }
+
+    void ClearAutocompleteButtons()
+    {
+        foreach (var button in _autocompleteButtons)
+        {
+            _autocompleteList.RemoveChild(button);
+            button.QueueFree();
+        }
+        _autocompleteButtons.Clear();
     }
 
     void ApplyAutocompleteButtonStyle(Button button, bool selected, Color textColor)
@@ -926,18 +1133,30 @@ public partial class ChatPanel : CanvasLayer
         if (index < 0 || index >= _autocompleteResults.Count)
             return;
 
-        string text = _chatInput.Text;
-        int start = Math.Clamp(_autocompleteReplaceStart, 0, text.Length);
-        int end = Math.Clamp(_autocompleteReplaceEnd, start, text.Length);
+        var entry = _autocompleteResults[index];
+        if (!TryGetAutocompleteContext(out int start, out int end, out string prefix, out _)
+            || start != _autocompleteReplaceStart || end != _autocompleteReplaceEnd
+            || !entry.DisplayName.StartsWith(prefix, StringComparison.CurrentCultureIgnoreCase))
+        {
+            CloseAutocompletePopup();
+            return;
+        }
 
-        string replacement = $"[{_autocompleteResults[index].DisplayName}]";
+        string text = _chatInput.Text;
+        string replacement = ChatItemLink.FormatLocalizedShortcut(entry);
         if (end == text.Length)
             replacement += " ";
 
-        _chatInput.Text = text[..start] + replacement + text[end..];
-        _chatInput.CaretColumn = start + replacement.Length;
         CloseAutocompletePopup();
+        string beforeCaret = text[..start] + replacement;
+        string completed = beforeCaret + text[end..];
+        if (completed.EnumerateRunes().Count() > _chatInput.MaxLength)
+            return;
+
+        _chatInput.Text = completed;
+        _chatInput.CaretColumn = beforeCaret.EnumerateRunes().Count();
         _chatInput.GrabFocus();
+        _chatInput.Edit();
     }
 
     int GetVisibleAutocompleteCount() => Math.Min(_autocompleteResults.Count, AutocompleteMaxResults);
@@ -988,6 +1207,7 @@ public partial class ChatPanel : CanvasLayer
 
     void OpenEmojiPopup()
     {
+        CloseAutocompletePopup();
         _emojiOpen = true;
         PositionEmojiPopup();
         UpdateEmojiTint();
@@ -997,9 +1217,12 @@ public partial class ChatPanel : CanvasLayer
 
     void CloseEmojiPopup()
     {
+        bool resumeEditing = _emojiOpen && _inputActive;
         _emojiOpen = false;
         _emojiOverlay.Visible = false;
         _emojiPopup.Visible = false;
+        if (resumeEditing)
+            FocusEditor();
     }
 
     void OnOverlayInput(InputEvent evt)
@@ -1021,11 +1244,7 @@ public partial class ChatPanel : CanvasLayer
     void UpdateEmojiTint()
     {
         Color tint = GetLocalPlayerColor();
-        var grid = _emojiPopup.GetNode<MarginContainer>("MarginContainer")
-            ?.GetChild<GridContainer>(0);
-        if (grid is null) return;
-
-        foreach (var child in grid.GetChildren())
+        foreach (var child in _emojiGrid.GetChildren())
         {
             if (child is TextureButton btn)
                 btn.Modulate = tint;
@@ -1036,51 +1255,60 @@ public partial class ChatPanel : CanvasLayer
 
     #region Messaging
 
-    void SubmitMessage()
+    bool SubmitMessage()
     {
         string text = _chatInput.Text.Trim();
         // Shortcut replacement is a nice-to-have; never let it block sending the message.
         try { text = ChatItemLink.ReplaceLocalizedItemShortcuts(text); }
         catch { }
-        if (string.IsNullOrEmpty(text))
-            return;
-        SendText(text);
+        return string.IsNullOrEmpty(text) || SendText(text);
     }
 
-    void SendText(string text)
+    bool SendText(string text)
     {
-        if (_netService is not null)
+        var previous = _netService;
+        ManageNetworkLifecycle();
+        if (previous is not null && !ReferenceEquals(previous, _netService))
+            return false;
+
+        if (_netService is { } netService)
         {
-            _netService.SendMessage(new ChatMessage { text = text });
-            AppendLocalMessage(_netService.NetId, text);
+            ulong senderId;
+            try
+            {
+                senderId = netService.NetId;
+                netService.SendMessage(new ChatMessage { text = text });
+                if (!ReferenceEquals(_netService, netService) || !netService.IsConnected)
+                    return false;
+            }
+            catch (Exception ex)
+            {
+                GD.PushWarning($"[Typing] Could not send chat to the current room: {ex.Message}");
+                return false;
+            }
+            AddChatEntry(senderId, text);
         }
         else
         {
             ulong localId = 0;
             try { localId = PlatformUtil.GetLocalPlayerId(PlatformUtil.PrimaryPlatform); }
             catch { }
-            AppendLocalMessage(localId, text);
+            AddChatEntry(localId, text);
         }
+        return true;
     }
 
-    void HandleChatMessage(ChatMessage message, ulong senderId)
+    void HandleChatMessage(long generation, ChatMessage message, ulong senderId)
     {
-        CallDeferred(MethodName.DeferredAppendMessage, (long)senderId, message.text);
+        if (generation != _networkGeneration || string.IsNullOrWhiteSpace(message.text))
+            return;
+        CallDeferred(MethodName.DeferredAppendMessage, generation, unchecked((long)senderId), message.text);
     }
 
-    void DeferredAppendMessage(long senderId, string text)
+    void DeferredAppendMessage(long generation, long senderId, string text)
     {
-        AppendRemoteMessage((ulong)senderId, text);
-    }
-
-    void AppendLocalMessage(ulong senderId, string text)
-    {
-        AddChatEntry(senderId, text);
-    }
-
-    void AppendRemoteMessage(ulong senderId, string text)
-    {
-        AddChatEntry(senderId, text);
+        if (generation == _networkGeneration && _netService is { IsConnected: true } && IsInsideTree())
+            AddChatEntry(unchecked((ulong)senderId), text);
     }
 
     void AddChatEntry(ulong senderId, string text)
@@ -1090,14 +1318,16 @@ public partial class ChatPanel : CanvasLayer
         string playerName = GetPlayerName(senderId);
         Color nameColor = GetPlayerColor(senderId);
 
-        bool hasLinks = ChatItemLink.ContainsLink(text);
+        bool isEmoji = EmojiData.IsEmoji(text, out _, out var emojiTex);
+        var segments = isEmoji ? null : ChatItemLink.Parse(text);
+        bool hasMeta = segments?.Any(segment => segment is LinkSegment or PowerSegment) == true;
 
         var label = new RichTextLabel
         {
             BbcodeEnabled = true,
             FitContent = true,
             ScrollActive = false,
-            MouseFilter = hasLinks ? Control.MouseFilterEnum.Pass : Control.MouseFilterEnum.Ignore,
+            MouseFilter = hasMeta ? Control.MouseFilterEnum.Pass : Control.MouseFilterEnum.Ignore,
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
             AutowrapMode = TextServer.AutowrapMode.WordSmart
         };
@@ -1109,97 +1339,20 @@ public partial class ChatPanel : CanvasLayer
         label.AddText(playerName);
         label.Pop();
 
-        if (EmojiData.IsEmoji(text, out _, out var emojiTex))
+        if (isEmoji)
         {
             label.AddText(": ");
             label.AddImage(emojiTex, EmojiDisplaySize, EmojiDisplaySize, nameColor);
         }
-        else if (hasLinks)
-        {
-            var segments = ChatItemLink.Parse(text);
-            var firstPower = segments.OfType<PowerSegment>().FirstOrDefault();
-            var firstTarget = segments.OfType<TargetSegment>().FirstOrDefault();
-
-            bool hasMeta = false;
-
-            if (firstPower is not null)
-            {
-                var creatureColor = new Color(firstPower.Power.CreatureColorHex);
-                var statusParts = L10n.Get("power_status").Split("{creature}");
-                label.AddText(statusParts[0]);
-                label.PushColor(creatureColor);
-                label.AddText(firstPower.Power.CreatureName);
-                label.Pop();
-                if (statusParts.Length > 1) label.AddText(statusParts[1]);
-
-                foreach (var seg in segments)
-                {
-                    switch (seg)
-                    {
-                        case TextSegment ts:
-                            label.AddText(ts.Text);
-                            break;
-                        case PowerSegment ps:
-                            bool isPlayer = ps.Power.CreatureColorHex != "FF5555";
-                            string powerMeta = $"power:{ps.Power.PowerIdStr}:{ps.Power.Amount}:{(isPlayer ? 1 : 0)}:{ps.Power.ApplierName}";
-                            label.PushMeta(powerMeta);
-                            label.PushColor(ChatItemLink.GetPowerColor(ps.Power));
-                            string amountStr = ps.Power.Amount != 0 ? $"{ps.Power.Amount}" : "";
-                            label.AddText($"[{ps.DisplayName}{amountStr}]");
-                            label.Pop();
-                            label.Pop();
-                            hasMeta = true;
-                            break;
-                    }
-                }
-            }
-            else if (firstTarget is not null)
-            {
-                var creatureColor = new Color(firstTarget.Target.CreatureColorHex);
-                var alertParts = L10n.Get("target_alert").Split("{creature}");
-                label.AddText(alertParts[0]);
-                label.PushColor(creatureColor);
-                label.AddText(firstTarget.Target.CreatureName);
-                label.Pop();
-                if (alertParts.Length > 1) label.AddText(alertParts[1]);
-            }
-            else
-            {
-                var firstLink = segments.OfType<LinkSegment>().FirstOrDefault();
-                string verb = firstLink is not null
-                    ? ChatItemLink.GetItemTypeLabel(firstLink.Link.Type)
-                    : "";
-                label.AddText(verb + ": ");
-
-                foreach (var seg in segments)
-                {
-                    switch (seg)
-                    {
-                        case TextSegment ts:
-                            label.AddText(ts.Text);
-                            break;
-                        case LinkSegment ls:
-                            label.PushMeta(ls.Link.MetaTag);
-                            label.PushColor(ChatItemLink.GetRarityColor(ls.Link));
-                            label.AddText($"[{ls.DisplayName}]");
-                            label.Pop();
-                            label.Pop();
-                            hasMeta = true;
-                            break;
-                    }
-                }
-            }
-
-            if (hasMeta)
-            {
-                label.MetaHoverStarted += meta => OnMetaHoverStarted(meta.AsString());
-                label.MetaHoverEnded += meta => OnMetaHoverEnded(meta.AsString());
-            }
-        }
         else
         {
-            label.AddText(": ");
-            label.AddText(text);
+            AppendMessageSegments(label, segments!);
+        }
+
+        if (hasMeta)
+        {
+            label.MetaHoverStarted += meta => OnMetaHoverStarted(meta.AsString());
+            label.MetaHoverEnded += meta => OnMetaHoverEnded(meta.AsString());
         }
 
         _messageList.AddChild(label);
@@ -1215,6 +1368,61 @@ public partial class ChatPanel : CanvasLayer
         _pendingScroll = true;
         FadeIn();
         ResetFadeTimer();
+    }
+
+    static void AppendMessageSegments(RichTextLabel label, List<MessageSegment> segments)
+    {
+        label.AddText(segments.FirstOrDefault() switch
+        {
+            LinkSegment link => $" {ChatItemLink.GetItemTypeLabel(link.Link.Type)}: ",
+            PowerSegment or TargetSegment => " ",
+            _ => ": "
+        });
+
+        foreach (var segment in segments)
+        {
+            switch (segment)
+            {
+                case TextSegment text:
+                    label.AddText(text.Text);
+                    break;
+                case LinkSegment item:
+                    AppendLinkedText(label, item.Link.MetaTag, ChatItemLink.GetRarityColor(item.Link), item.DisplayName);
+                    break;
+                case PowerSegment status:
+                    var power = status.Power;
+                    AppendCreatureMessage(label, "power_status", power.CreatureName, power.CreatureColorHex);
+                    bool isPlayer = !power.CreatureColorHex.Equals("FF5555", StringComparison.OrdinalIgnoreCase);
+                    string applier = Uri.EscapeDataString(power.ApplierName);
+                    string creature = Uri.EscapeDataString(power.CreatureName);
+                    string meta = FormattableString.Invariant($"power:{power.PowerIdStr}:{power.Amount}:{(isPlayer ? 1 : 0)}:{applier}:{creature}");
+                    string amount = power.Amount == 0 ? "" : $"{power.Amount}";
+                    AppendLinkedText(label, meta, ChatItemLink.GetPowerColor(power), status.DisplayName + amount);
+                    break;
+                case TargetSegment target:
+                    AppendCreatureMessage(label, "target_alert", target.Target.CreatureName, target.Target.CreatureColorHex);
+                    break;
+            }
+        }
+    }
+
+    static void AppendCreatureMessage(RichTextLabel label, string translation, string creature, string color)
+    {
+        var parts = L10n.Get(translation).Split("{creature}", 2, StringSplitOptions.None);
+        label.AddText(parts[0]);
+        label.PushColor(new Color(color));
+        label.AddText(creature);
+        label.Pop();
+        if (parts.Length > 1) label.AddText(parts[1]);
+    }
+
+    static void AppendLinkedText(RichTextLabel label, string meta, Color color, string title)
+    {
+        label.PushMeta(meta);
+        label.PushColor(color);
+        label.AddText($"[{title}]");
+        label.Pop();
+        label.Pop();
     }
 
     void OnScrollRangeChanged()
@@ -1237,36 +1445,51 @@ public partial class ChatPanel : CanvasLayer
         if (hovered.IsAncestorOf(_root) || _root.IsAncestorOf(hovered) || hovered == _root)
             return false;
 
-        Node? current = hovered;
-        while (current is not null)
+        for (Node? current = hovered; current is not null; current = current.GetParent())
         {
-            switch (current)
+            string? link;
+            try
             {
-                case NPower nPower when nPower.Model is { } pm:
-                    SendText(ChatItemLink.EncodePower(pm, pm.Owner));
-                    return true;
-
-                case NCardHolder holder when holder.CardModel is { } card:
-                    SendText(ChatItemLink.EncodeCard(card));
-                    return true;
-
-                case NPotionHolder potionHolder when potionHolder.Potion is { } potion:
-                    SendText(ChatItemLink.EncodePotion(potion.Model));
-                    return true;
-
-                case NRelicInventoryHolder relicHolder when relicHolder.Relic?.Model is { } relic:
-                    SendText(ChatItemLink.EncodeRelic(relic));
-                    return true;
-
-                case NCreature nCreature when nCreature.Entity is { } entity:
-                    SendText(ChatItemLink.EncodeTarget(entity));
-                    return true;
+                link = current switch
+                {
+                    NPower { Model: { IsMutable: true, Owner: { } owner } power } => ChatItemLink.EncodePower(power, owner),
+                    NCard { Visibility: ModelVisibility.Visible, Model: { } card } => ChatItemLink.EncodeCard(card),
+                    NCardHolder { CardNode: null or { Visibility: ModelVisibility.Visible }, CardModel: { } card } => ChatItemLink.EncodeCard(card),
+                    NPotionHolder { Potion.Model: { } potion } => ChatItemLink.EncodePotion(potion),
+                    NRelicInventoryHolder { Relic.Model: { } relic } => ChatItemLink.EncodeRelic(relic),
+                    NCreature { Entity: { } creature } => ChatItemLink.EncodeTarget(creature),
+                    _ => GetScreenItemLink(current)
+                };
             }
-            current = current.GetParent();
+            catch
+            {
+                // Third-party nodes can still be initializing when hovered.
+                continue;
+            }
+
+            if (link is null) continue;
+            SendText(link);
+            return true;
         }
 
         return false;
     }
+
+    // Keep optional screen APIs separate from inventory sharing on older releases.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string? GetScreenItemLink(Node node) => node switch
+    {
+        NDeckHistoryEntry { Card: { } card } => ChatItemLink.EncodeCard(card),
+        NMerchantSlot { Entry: MerchantCardEntry { CreationResult.Card: { } card } } => ChatItemLink.EncodeCard(card),
+        NMerchantSlot { Entry: MerchantPotionEntry { Model: { } potion } } => ChatItemLink.EncodePotion(potion),
+        NMerchantSlot { Entry: MerchantRelicEntry { Model: { } relic } } => ChatItemLink.EncodeRelic(relic),
+        NRewardButton { Reward: PotionReward { SuccessfullySelected: false, Potion: { } potion } } => ChatItemLink.EncodePotion(potion),
+        NRewardButton { Reward: RelicReward { SuccessfullySelected: false, Relic: { } relic } } => ChatItemLink.EncodeRelic(relic),
+        NRelicCollectionEntry { ModelVisibility: ModelVisibility.Visible, relic: { } relic } => ChatItemLink.EncodeRelic(relic),
+        NRelicBasicHolder { Relic.Model: { } relic } => ChatItemLink.EncodeRelic(relic),
+        NTreasureRoomRelicHolder { Relic.Model: { } relic } => ChatItemLink.EncodeRelic(relic),
+        _ => null
+    };
 
     #endregion
 
@@ -1279,56 +1502,50 @@ public partial class ChatPanel : CanvasLayer
 
         DismissPreview();
 
-        Control? preview;
-
-        if (TryParsePowerMeta(meta, out var powerData, out bool isPlayer))
+        Control? preview = null;
+        try
         {
-            preview = CreatePowerPreview(powerData, isPlayer);
-        }
-        else if (ChatItemLink.TryParseMeta(meta, out var link))
-        {
-            bool isCard = link.Type == ItemLinkType.Card;
-            preview = isCard
-                ? InstantiateCardContainer()
-                : link.Type switch
+            ItemLinkData link = default;
+            bool isCard = false;
+            if (TryParsePowerMeta(meta, out var powerData, out bool isPlayer))
+            {
+                preview = CreatePowerPreview(powerData, isPlayer);
+            }
+            else if (ChatItemLink.TryParseMeta(meta, out link))
+            {
+                isCard = link.Type == ItemLinkType.Card;
+                preview = link.Type switch
                 {
+                    ItemLinkType.Card => InstantiateCardContainer(),
                     ItemLinkType.Potion => CreatePotionPreview(link),
                     ItemLinkType.Relic => CreateRelicPreview(link),
                     ItemLinkType.Power => CreateStandalonePowerPreview(link),
                     _ => null
                 };
+            }
 
             if (preview is null) return;
 
             preview.MouseFilter = Control.MouseFilterEnum.Ignore;
-            SetSubtreeMouseIgnore(preview);
             _root.AddChild(preview);
 
             if (isCard && !InitCardPreview(preview, link))
-            {
-                preview.QueueFree();
                 return;
-            }
 
+            SetSubtreeMouseIgnore(preview);
+            PositionPreviewAtMouse(preview);
             _activePreview = preview;
             _activePreviewMeta = meta;
-            PositionPreviewAtMouse(preview);
-            return;
         }
-        else
+        catch
         {
-            return;
+            // A missing asset or broken mod model does not remove the chat message.
         }
-
-        if (preview is null) return;
-
-        preview.MouseFilter = Control.MouseFilterEnum.Ignore;
-        SetSubtreeMouseIgnore(preview);
-        _root.AddChild(preview);
-
-        _activePreview = preview;
-        _activePreviewMeta = meta;
-        PositionPreviewAtMouse(preview);
+        finally
+        {
+            if (preview is not null && preview != _activePreview)
+                preview.QueueFree();
+        }
     }
 
     void OnMetaHoverEnded(string meta)
@@ -1365,8 +1582,8 @@ public partial class ChatPanel : CanvasLayer
         float y = mousePos.Y - ph * 0.5f;
 
         if (x < 4f) x = mousePos.X + 16f;
-        y = Math.Clamp(y, 4f, vpSize.Y - ph - 4f);
-        x = Math.Clamp(x, 4f, vpSize.X - pw - 4f);
+        y = Math.Clamp(y, 4f, Math.Max(4f, vpSize.Y - ph - 4f));
+        x = Math.Clamp(x, 4f, Math.Max(4f, vpSize.X - pw - 4f));
 
         preview.Position = new Vector2(x, y);
     }
@@ -1428,30 +1645,24 @@ public partial class ChatPanel : CanvasLayer
     static bool TryParsePowerMeta(string meta, out PowerLinkData data, out bool isPlayer)
     {
         data = default;
-        isPlayer = true;
-        if (!meta.StartsWith("power:")) return false;
+        isPlayer = false;
+        string[] parts = meta.Split(':', 6);
+        if (parts.Length != 6 || parts[0] != "power" || parts[3] is not ("0" or "1")
+            || !int.TryParse(parts[2], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int amount))
+            return false;
 
-        string[] parts = meta.Split(':');
-        if (parts.Length < 3) return false;
-
-        string powerId = parts[1];
-        if (!int.TryParse(parts[2], out int amount)) return false;
-
-        if (parts.Length >= 4)
-            isPlayer = parts[3] == "1";
-
-        string applierName = parts.Length >= 5 ? parts[4] : "";
-
-        data = new PowerLinkData(powerId, amount, "", "", applierName);
+        isPlayer = parts[3] == "1";
+        data = new PowerLinkData(parts[1], amount, Uri.UnescapeDataString(parts[5]), "", Uri.UnescapeDataString(parts[4]));
         return true;
     }
 
     static Control? CreateHoverTipControl(HoverTip tip)
     {
+        Control? control = null;
         try
         {
             var scene = PreloadManager.Cache.GetScene("res://scenes/ui/hover_tip.tscn");
-            var control = scene.Instantiate<Control>();
+            control = scene.Instantiate<Control>();
 
             var title = control.GetNode<MegaLabel>("%Title");
             if (tip.Title is null)
@@ -1471,7 +1682,11 @@ public partial class ChatPanel : CanvasLayer
             control.ResetSize();
             return control;
         }
-        catch { return null; }
+        catch
+        {
+            control?.QueueFree();
+            return null;
+        }
     }
 
     static void SetSubtreeMouseIgnore(Node node)
@@ -1497,6 +1712,7 @@ public partial class ChatPanel : CanvasLayer
     void FadeIn()
     {
         _fadeTween?.Kill();
+        _chatContainer.Show();
         _fadeTween = CreateTween();
         _fadeTween.TweenProperty(_chatContainer, "modulate:a", 1.0f, 0.2f);
         _faded = false;
@@ -1510,6 +1726,8 @@ public partial class ChatPanel : CanvasLayer
         _fadeTween?.Kill();
         _fadeTween = CreateTween();
         _fadeTween.TweenProperty(_chatContainer, "modulate:a", 0.0f, FadeDuration);
+        // Transparent Controls still take mouse input, including the built-in scrollbar.
+        _fadeTween.TweenCallback(Callable.From(_chatContainer.Hide));
         _faded = true;
     }
 
@@ -1519,86 +1737,91 @@ public partial class ChatPanel : CanvasLayer
 
     void ManageNetworkLifecycle()
     {
-        var available = TryGetNetService();
+        var run = RunManager.Instance;
+        var runService = run.IsInProgress ? run.NetService : null;
+        if (runService is { IsConnected: true } && runService.Type.IsMultiplayer())
+        {
+            UseNetService(runService);
+            return;
+        }
 
-        if (available is not null && !_handlerRegistered)
+        var lobbyService = ChatLobbyNetwork.Service;
+        if (lobbyService is not { IsConnected: true }
+            && NGame.Instance?.RootSceneContainer?.CurrentScene is NMainMenu mainMenu
+            && mainMenu.SubmenuStack?.Peek() is NCharacterSelectScreen characterSelect)
+            lobbyService = characterSelect.Lobby?.NetService;
+
+        UseNetService(lobbyService is { IsConnected: true } && lobbyService.Type.IsMultiplayer() ? lobbyService : null);
+    }
+
+    void UseNetService(INetGameService? service, bool clearHistory = true)
+    {
+        if (!ReferenceEquals(_netService, service))
         {
-            RegisterHandler(available);
+            var previous = _netService;
+            var previousHandler = _chatMessageHandler;
+            _netService = service;
+            _chatMessageHandler = null;
+            _networkGeneration++;
+            if (previous is not null && previousHandler is not null)
+                RemoveChatHandler(previous, previousHandler);
+            if (clearHistory && previous is not null)
+                ClearRoomChat();
         }
-        else if (available is not null && _handlerRegistered && available != _netService)
+
+        if (service is null || _chatMessageHandler is not null)
+            return;
+
+        // Capture the registration, including callbacks already queued when a room closes.
+        long generation = ++_networkGeneration;
+        MessageHandlerDelegate<ChatMessage> handler = (message, senderId) => HandleChatMessage(generation, message, senderId);
+        try
         {
-            UnregisterHandler();
-            RegisterHandler(available);
+            service.RegisterMessageHandler(handler);
+            _chatMessageHandler = handler;
         }
-        else if (available is null && _handlerRegistered)
+        catch (Exception ex)
         {
-            UnregisterHandler();
+            _networkGeneration++;
+            RemoveChatHandler(service, handler);
+            GD.PushWarning($"[Typing] Could not register chat for the current room: {ex.Message}");
         }
     }
 
-    void RegisterHandler(INetGameService netService)
+    static void RemoveChatHandler(INetGameService service, MessageHandlerDelegate<ChatMessage> handler)
     {
-        _netService = netService;
-        _netService.RegisterMessageHandler<ChatMessage>(HandleChatMessage);
-        _handlerRegistered = true;
-    }
-
-    void UnregisterHandler()
-    {
-        if (_handlerRegistered && _netService is not null)
+        try
         {
-            try { _netService.UnregisterMessageHandler<ChatMessage>(HandleChatMessage); }
-            catch { }
+            service.UnregisterMessageHandler(handler);
         }
-        _netService = null;
-        _handlerRegistered = false;
-        _cachedCharScreen = null;
-    }
-
-    INetGameService? TryGetNetService()
-    {
-        var rm = RunManager.Instance;
-        if (rm is not null && rm.IsInProgress
-            && rm.NetService?.Type.IsMultiplayer() == true
-            && rm.NetService.IsConnected)
-            return rm.NetService;
-
-        var charScreen = FindCharacterSelectScreenCached();
-        if (charScreen?.Lobby?.NetService is { } lobbyNet
-            && lobbyNet.Type.IsMultiplayer()
-            && lobbyNet.IsConnected)
-            return lobbyNet;
-
-        return null;
-    }
-
-    NCharacterSelectScreen? FindCharacterSelectScreenCached()
-    {
-        if (_cachedCharScreen is not null
-            && GodotObject.IsInstanceValid(_cachedCharScreen)
-            && _cachedCharScreen.IsInsideTree())
-            return _cachedCharScreen;
-
-        var game = NGame.Instance;
-        if (game is null) return null;
-        var scene = game.RootSceneContainer?.CurrentScene;
-        if (scene is null) return null;
-
-        _cachedCharScreen = FindChildOfType<NCharacterSelectScreen>(scene);
-        return _cachedCharScreen;
-    }
-
-    static T? FindChildOfType<T>(Node root) where T : class
-    {
-        foreach (var child in root.GetChildren())
+        catch (Exception ex)
         {
-            if (child is T match)
-                return match;
-            var found = FindChildOfType<T>(child);
-            if (found is not null)
-                return found;
+            GD.PushWarning($"[Typing] Could not unregister the previous chat handler: {ex.Message}");
         }
-        return null;
+    }
+
+    void ClearRoomChat()
+    {
+        _dragging = false;
+        _dragPending = false;
+        DismissPreview();
+        _pendingScroll = false;
+        foreach (var label in _messageLabels)
+        {
+            _messageList.RemoveChild(label);
+            label.QueueFree();
+        }
+        _messageLabels.Clear();
+        _messagePanel.Hide();
+        _chatInput.Clear();
+        if (_inputActive)
+            CloseInput(interrupted: true);
+        else
+            CloseAutocompletePopup();
+        _fadeTween?.Kill();
+        _chatContainer.Modulate = new Color(1, 1, 1, 0);
+        _chatContainer.Hide();
+        _faded = true;
     }
 
     #endregion
@@ -1607,12 +1830,10 @@ public partial class ChatPanel : CanvasLayer
 
     string GetPlayerName(ulong senderId)
     {
-        if (_netService is null)
-            return senderId.ToString();
-
         try
         {
-            return PlatformUtil.GetPlayerName(_netService.Platform, senderId);
+            var platform = _netService?.Platform ?? PlatformUtil.PrimaryPlatform;
+            return PlatformUtil.GetPlayerName(platform, senderId);
         }
         catch
         {
